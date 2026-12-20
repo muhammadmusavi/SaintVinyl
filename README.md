@@ -52,12 +52,3 @@ vinyl sc "query" --print
 | `q` | Quit |
 
 ```
-
-### ۲) تنظیم بخش `About` و پین کردن روی پروفایل
-* سمت راست بالای بخش **About** روی آیکون چرخ‌دنده (`⚙`) کلیک کن[cite: 3]:
-  * **Description:** `Lightweight Rust terminal music player with mpv, Kitty graphics, procedural reverb DSP & SoundCloud streaming`
-  * **Topics:** `rust` `tui` `music-player` `mpv` `kitty` `soundcloud` `dsp` `linux`
-* روی دکمه‌ی **`Pin`** بالای صفحه کلیک کن تا کنار `spectra` تو صفحه‌ی اصلی پروفایلت نمایش داده بشه[cite: 2, 3].
-می‌خوای یه اسکرین‌شات از خودِ `SaintVinyl` در حال پخش هم بذاریم بالای `README.md` تا ظاهر پلیر و ویژوالایزرش همون اول صفحه دیده بشه؟
-
-```
