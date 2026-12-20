@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use vinyl_core::audio::AudioAnalyzer;
-use vinyl_core::cover::CoverManager;
+use vinyl_core::cover::{CoverLookup, CoverManager};
 use vinyl_core::dsp::{self, AcousticProfile, AudioFxPreset};
 use vinyl_core::model::{
     expand_tilde, fmt_time, is_audio_file, music_home_dir, natural_cmp, persian_layout_to_ascii,
@@ -1814,7 +1814,7 @@ impl SaintVinylApp {
             .map(|tr| (tr.target(), tr.is_url(), tr.thumbnail.clone()));
         if let Some((key, is_url, hint)) = track_info {
             match self.covers.get_or_fetch(&key, is_url, hint.as_deref()) {
-                Some(cover) => {
+                CoverLookup::Found(cover) => {
                     if self.applied_cover_key.as_deref() != Some(key.as_str()) {
                         self.visual
                             .set_cover(&cover.rgba, cover.width, cover.height);
@@ -1837,18 +1837,49 @@ impl SaintVinylApp {
                         self.applied_cover_key = Some(key);
                     }
                 }
-                None => {
+                CoverLookup::Missing => {
                     if self.applied_cover_key.take().is_some() {
                         self.visual.clear_cover();
                         self.cover_tex = None;
                     }
                 }
+                CoverLookup::Pending => {}
             }
+            self.prefetch_upcoming_covers();
         } else {
             self.covers.poll();
             if self.applied_cover_key.take().is_some() {
                 self.visual.clear_cover();
                 self.cover_tex = None;
+            }
+        }
+    }
+
+    fn prefetch_upcoming_covers(&mut self) {
+        match self.active_next_ctx() {
+            NextCtx::Sc => {
+                let start = self
+                    .current_sc_index()
+                    .map(|i| i + 1)
+                    .unwrap_or(self.sc_cursor);
+                let mut count = 0usize;
+                for sc in self.sc_results.iter().skip(start) {
+                    if sc.is_playlist {
+                        continue;
+                    }
+                    self.covers.prefetch(&sc.url, true, sc.thumbnail.as_deref());
+                    count += 1;
+                    if count >= 2 {
+                        break;
+                    }
+                }
+            }
+            NextCtx::Queue => {
+                let start = self.current_idx.map(|i| i + 1).unwrap_or(0);
+                for tr in self.queue.iter().skip(start).take(2) {
+                    self.covers
+                        .prefetch(&tr.target(), tr.is_url(), tr.thumbnail.as_deref());
+                }
             }
         }
     }
@@ -1904,11 +1935,16 @@ impl SaintVinylApp {
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
 
-                let vw = ui.available_width();
-                let max_vh = (ui.available_height() - 205.0).clamp(140.0, 300.0);
-                let vh = (vw / (W as f32 / H as f32)).clamp(140.0, max_vh);
-                let (rect, _resp) =
-                    ui.allocate_exact_size(egui::vec2(vw, vh), egui::Sense::hover());
+                // Match the terminal wide layout: the artwork/visualizer grows
+                // with the window while the list panel stays narrow beside it.
+                let aspect = W as f32 / H as f32;
+                let slot_w = ui.available_width();
+                let max_vh = (ui.available_height() - 185.0).max(140.0);
+                let vh = (slot_w / aspect).min(max_vh);
+                let vw = (vh * aspect).min(slot_w);
+                let (slot, _resp) =
+                    ui.allocate_exact_size(egui::vec2(slot_w, vh), egui::Sense::hover());
+                let rect = egui::Rect::from_center_size(slot.center(), egui::vec2(vw, vh));
                 let painter = ui.painter_at(rect);
                 painter.rect_filled(rect, 4.0, col([10, 10, 14]));
                 painter.rect_stroke(rect, 4.0, Stroke::new(1.0_f32, col(BORDER_DIM)));
@@ -2660,7 +2696,8 @@ impl eframe::App for SaintVinylApp {
                 let avail = ui.available_size();
                 let wide = avail.x >= 760.0;
                 if wide {
-                    let left_w = (avail.x * 0.43).clamp(320.0, 430.0);
+                    let right_w = (avail.x * 0.33).clamp(300.0, 430.0);
+                    let left_w = (avail.x - right_w - 12.0).max(280.0);
                     ui.horizontal(|ui| {
                         ui.allocate_ui_with_layout(
                             egui::vec2(left_w, avail.y),
@@ -2669,8 +2706,7 @@ impl eframe::App for SaintVinylApp {
                                 self.left_panel(ui, &snap, playing, theme);
                             },
                         );
-                        ui.add_space(10.0);
-                        let right_w = (avail.x - left_w - 10.0).max(200.0);
+                        ui.add_space(12.0);
                         ui.allocate_ui_with_layout(
                             egui::vec2(right_w, avail.y),
                             egui::Layout::top_down(egui::Align::Min),

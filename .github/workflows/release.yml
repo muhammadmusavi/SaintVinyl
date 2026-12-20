@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to attach assets to (e.g. v0.2.0)"
+        description: "Release tag to attach assets to (e.g. v0.4.0)"
         required: false
         type: string
 
@@ -57,7 +57,7 @@ jobs:
           EOF
           chmod +x "$APPDIR/AppRun"
           curl -fsSL -o /tmp/appimagetool-x86_64.AppImage \
-            https://github.com/AppImage/AppImageKit/releases/download/continuous/appimagetool-x86_64.AppImage
+            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
           chmod +x /tmp/appimagetool-x86_64.AppImage
           ARCH=x86_64 /tmp/appimagetool-x86_64.AppImage \
             --appimage-extract-and-run "$APPDIR" \
@@ -90,7 +90,7 @@ jobs:
       - name: Build GUI (release)
         run: cargo build --release -p saintvinyl
 
-      - name: Package portable zip with best-effort mpv
+      - name: Package portable zip (mpv + yt-dlp + ffmpeg)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -99,29 +99,16 @@ jobs:
           New-Item -ItemType Directory -Force $dist | Out-Null
           Copy-Item 'target/release/saintvinyl.exe' $dist
 
-          $readme = @"
-          SaintVinyl for Windows (portable)
-          =================================
-          Run saintvinyl.exe to launch the desktop player.
-          MP3, FLAC, OGG, OPUS, WAV, M4A, AAC and SoundCloud links are supported.
+          $headers = @{ 'User-Agent' = 'SaintVinyl-Release-Build' }
+          $tmpRoot = Join-Path $env:RUNNER_TEMP 'saintvinyl-deps'
+          if (Test-Path $tmpRoot) { Remove-Item -Recurse -Force $tmpRoot }
+          New-Item -ItemType Directory -Force $tmpRoot | Out-Null
+          $bundled = @()
 
-          Requirements:
-          - mpv: bundled in this ZIP when available. Otherwise install mpv from
-            https://mpv.io and add it to PATH (or place mpv.exe next to saintvinyl.exe).
-          - yt-dlp + ffmpeg (optional): needed for SoundCloud search/streaming/downloads
-            and embedded cover art. Place them next to saintvinyl.exe or in PATH.
-
-          TUI binary: build from source with `cargo build --release -p vinyl` on Windows.
-          "@
-          Set-Content -Path (Join-Path $dist 'README.txt') -Value $readme -Encoding UTF8
-
-          $mpvDownloaded = $false
-          $tmpRoot = Join-Path $env:RUNNER_TEMP 'saintvinyl-mpv'
+          # 1) Portable mpv (shinchiro/mpv-winbuild-cmake)
           try {
-            if (Test-Path $tmpRoot) { Remove-Item -Recurse -Force $tmpRoot }
-            New-Item -ItemType Directory -Force $tmpRoot | Out-Null
-
-            $headers = @{ 'User-Agent' = 'SaintVinyl-Release-Build' }
+            $mpvDir = Join-Path $tmpRoot 'mpv'
+            New-Item -ItemType Directory -Force $mpvDir | Out-Null
             $release = Invoke-RestMethod `
               -Uri 'https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/latest' `
               -Headers $headers
@@ -133,12 +120,11 @@ jobs:
                 Where-Object { $_.name -match '^mpv-x86_64-.*\.(7z|zip)$' } |
                 Select-Object -First 1
             }
-
             if ($asset) {
-              $archive = Join-Path $tmpRoot $asset.name
+              $archive = Join-Path $mpvDir $asset.name
               Write-Host "Downloading portable mpv: $($asset.name)"
               Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $archive
-              $extractDir = Join-Path $tmpRoot 'extracted'
+              $extractDir = Join-Path $mpvDir 'extracted'
               New-Item -ItemType Directory -Force $extractDir | Out-Null
               if ($archive -match '\.zip$') {
                 Expand-Archive -Path $archive -DestinationPath $extractDir -Force
@@ -158,23 +144,74 @@ jobs:
                 Select-Object -First 1
               if ($mpvExe) {
                 Get-ChildItem $mpvExe.DirectoryName -File | Copy-Item -Destination $dist -Force
-                $mpvDownloaded = $true
+                $bundled += 'mpv'
               }
             } else {
               Write-Warning 'No portable mpv asset found in latest shinchiro release'
             }
           } catch {
-            Write-Warning "Portable mpv download failed (continuing without it): $_"
+            Write-Warning "Portable mpv download failed (continuing): $_"
           }
 
-          if (-not $mpvDownloaded) {
-            Add-Content -Path (Join-Path $dist 'README.txt') -Encoding UTF8 -Value @"
+          # 2) yt-dlp standalone executable
+          try {
+            Write-Host 'Downloading yt-dlp.exe'
+            Invoke-WebRequest `
+              -Uri 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe' `
+              -OutFile (Join-Path $dist 'yt-dlp.exe') `
+              -Headers $headers
+            $bundled += 'yt-dlp'
+          } catch {
+            Write-Warning "yt-dlp download failed (continuing): $_"
+          }
 
-          NOTE: mpv was not bundled in this build. Install mpv from https://mpv.io
-          and make mpv.exe available in PATH or next to saintvinyl.exe.
+          # 3) ffmpeg + ffprobe (BtbN Windows GPL builds)
+          try {
+            Write-Host 'Downloading ffmpeg/ffprobe'
+            $ffZip = Join-Path $tmpRoot 'ffmpeg.zip'
+            Invoke-WebRequest `
+              -Uri 'https://github.com/BtbN/FFmpeg-Builds/releases/latest/download/ffmpeg-master-latest-win64-gpl.zip' `
+              -OutFile $ffZip `
+              -Headers $headers
+            $ffDir = Join-Path $tmpRoot 'ffmpeg-extracted'
+            Expand-Archive -Path $ffZip -DestinationPath $ffDir -Force
+            $ffmpegExe = Get-ChildItem $ffDir -Recurse -Filter 'ffmpeg.exe' -ErrorAction SilentlyContinue |
+              Select-Object -First 1
+            $ffprobeExe = Get-ChildItem $ffDir -Recurse -Filter 'ffprobe.exe' -ErrorAction SilentlyContinue |
+              Select-Object -First 1
+            if ($ffmpegExe) {
+              Copy-Item $ffmpegExe.FullName (Join-Path $dist 'ffmpeg.exe') -Force
+              if ($ffprobeExe) {
+                Copy-Item $ffprobeExe.FullName (Join-Path $dist 'ffprobe.exe') -Force
+              }
+              $bundled += 'ffmpeg'
+            } else {
+              Write-Warning 'ffmpeg.exe not found in downloaded archive'
+            }
+          } catch {
+            Write-Warning "ffmpeg download failed (continuing): $_"
+          }
+
+          $bundledText = if ($bundled.Count -gt 0) { $bundled -join ', ' } else { 'none' }
+          $readme = @"
+          SaintVinyl for Windows (portable)
+          =================================
+          Run saintvinyl.exe to launch the desktop player.
+          MP3, FLAC, OGG, OPUS, WAV, M4A, AAC and SoundCloud links are supported.
+
+          Bundled tools in this ZIP: $bundledText
+          mpv plays audio, yt-dlp handles SoundCloud search/streaming/downloads,
+          and ffmpeg handles cover extraction, audio conversion and FX.
+
+          If any tool was not bundled, install it from its website or place the
+          .exe next to saintvinyl.exe:
+          - mpv: https://mpv.io
+          - yt-dlp: https://github.com/yt-dlp/yt-dlp
+          - ffmpeg: https://ffmpeg.org
+
+          TUI binary: build from source with cargo build --release -p vinyl on Windows.
           "@
-          }
-
+          Set-Content -Path (Join-Path $dist 'README.txt') -Value $readme -Encoding UTF8
           Compress-Archive -Path (Join-Path $dist '*') -DestinationPath 'SaintVinyl-windows-x86_64.zip' -Force
 
       - name: Upload Windows artifact
@@ -195,14 +232,89 @@ jobs:
       - name: Build GUI (release)
         run: cargo build --release -p saintvinyl
 
+      - name: Install macOS tool dependencies
+        run: brew install mpv ffmpeg
+
       - name: Package SaintVinyl.app and dmg
         run: |
           set -euo pipefail
           APP="SaintVinyl.app"
+          BIN_DIR="$APP/Contents/MacOS"
           rm -rf "$APP" SaintVinyl.iconset
-          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-          cp target/release/saintvinyl "$APP/Contents/MacOS/saintvinyl"
-          chmod +x "$APP/Contents/MacOS/saintvinyl"
+          mkdir -p "$BIN_DIR" "$APP/Contents/Resources"
+          cp target/release/saintvinyl "$BIN_DIR/saintvinyl"
+          chmod +x "$BIN_DIR/saintvinyl"
+
+          # Official universal standalone yt-dlp binary
+          curl -fsSL -o "$BIN_DIR/yt-dlp" \
+            https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_macos
+          chmod +x "$BIN_DIR/yt-dlp"
+
+          resolve_dep() {
+            local owner="$1" dep="$2"
+            if [[ "$dep" == @rpath/* ]]; then
+              local rest="${dep#@rpath/}"
+              local rp candidate
+              while IFS= read -r rp; do
+                [ -n "$rp" ] || continue
+                rp="${rp/@loader_path/$(dirname "$owner")}"
+                rp="${rp/@executable_path/$(dirname "$owner")}"
+                candidate="$rp/$rest"
+                if [ -e "$candidate" ]; then
+                  echo "$candidate"
+                  return 0
+                fi
+              done < <(otool -l "$owner" | awk '/cmd LC_RPATH/{flag=1} flag && /path /{print $2; flag=0}')
+              for rp in "$(dirname "$owner")" /opt/homebrew/lib /usr/local/lib; do
+                candidate="$rp/$rest"
+                if [ -e "$candidate" ]; then
+                  echo "$candidate"
+                  return 0
+                fi
+              done
+              return 1
+            elif [[ "$dep" == @loader_path/* ]]; then
+              echo "$(dirname "$owner")/${dep#@loader_path/}"
+            else
+              echo "$dep"
+            fi
+          }
+
+          processing=""
+          copy_deps() {
+            local osrc="$1" odst="$2"
+            case "$processing" in
+              *"|$odst|"*) return ;;
+            esac
+            processing="$processing|$odst|"
+            local dep resolved base target
+            while IFS= read -r dep; do
+              case "$dep" in
+                /System/Library/*|/usr/lib/*|@executable_path/*) continue ;;
+              esac
+              resolved="$(resolve_dep "$osrc" "$dep" || true)"
+              [ -n "$resolved" ] && [ -e "$resolved" ] || continue
+              base="$(basename "$resolved")"
+              target="$(dirname "$odst")/$base"
+              if [ ! -e "$target" ]; then
+                cp -L "$resolved" "$target"
+                chmod u+w "$target"
+                install_name_tool -id "@executable_path/$base" "$target" 2>/dev/null || true
+                copy_deps "$resolved" "$target"
+              fi
+              install_name_tool -change "$dep" "@executable_path/$base" "$odst" 2>/dev/null || true
+            done < <(otool -L "$osrc" | awk 'NR>1 {print $1}')
+          }
+          bundle_tool() {
+            local tool="$1" dest="$2"
+            local src
+            src="$(command -v "$tool")"
+            cp -L "$src" "$dest/$tool"
+            chmod u+x "$dest/$tool"
+            copy_deps "$src" "$dest/$tool"
+          }
+          bundle_tool mpv "$BIN_DIR"
+          bundle_tool ffmpeg "$BIN_DIR"
 
           mkdir -p SaintVinyl.iconset
           sips -z 16 16 assets/saintvinyl.png --out SaintVinyl.iconset/icon_16x16.png >/dev/null
@@ -217,7 +329,7 @@ jobs:
 
           VERSION="${GITHUB_REF_NAME#v}"
           if [ -z "$VERSION" ] || [ "$VERSION" = "$GITHUB_REF_NAME" ] && [ "$GITHUB_REF_TYPE" != "tag" ]; then
-            VERSION="0.2.0"
+            VERSION="0.4.0"
           fi
 
           cat > "$APP/Contents/Info.plist" <<EOF
@@ -255,6 +367,10 @@ jobs:
           </plist>
           EOF
 
+          # Re-sign every bundled binary/dylib after install_name_tool rewrites.
+          while IFS= read -r -d '' f; do
+            codesign --force --sign - "$f" >/dev/null 2>&1 || true
+          done < <(find "$BIN_DIR" -type f -print0)
           codesign --force --deep --sign - "$APP" || true
           hdiutil create -volname "SaintVinyl" -srcfolder "$APP" -ov -format UDZO SaintVinyl-macos-arm64.dmg
 
