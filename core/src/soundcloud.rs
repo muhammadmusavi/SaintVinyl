@@ -149,7 +149,7 @@ fn oembed_track(url: &str) -> Option<(Option<String>, Option<String>, Option<Str
     } else {
         url.to_string()
     };
-    let out = Command::new("curl")
+    let out = crate::tools::tool_command("curl")
         .args([
             "-sfL",
             "--max-time",
@@ -208,7 +208,7 @@ struct ScApiMeta {
 }
 
 fn curl_stdout(args: &[&str]) -> Option<Vec<u8>> {
-    let out = Command::new("curl")
+    let out = crate::tools::tool_command("curl")
         .args(args)
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -498,7 +498,7 @@ fn resolve_stream_api_v2_with_cid(url: &str, client_id: &str) -> Option<String> 
 }
 
 fn resolve_stream_ytdlp(url: &str, cookies_browser: Option<&str>) -> Option<String> {
-    let mut cmd = Command::new("yt-dlp");
+    let mut cmd = crate::tools::tool_command("yt-dlp");
     cmd.args([
         "-g",
         "-f",
@@ -981,7 +981,7 @@ fn search_ytdlp(
     if q.is_empty() {
         return Ok(Vec::new());
     }
-    let mut cmd = Command::new("yt-dlp");
+    let mut cmd = crate::tools::tool_command("yt-dlp");
     cmd.args(["--flat-playlist", "--dump-json", "--no-warnings", "--quiet"]);
     if let Some(browser) = cookies_browser {
         cmd.args(["--cookies-from-browser", browser]);
@@ -1210,7 +1210,7 @@ pub fn spawn_resolve_playlist(
 }
 
 fn has_ffmpeg() -> bool {
-    Command::new("ffmpeg")
+    crate::tools::tool_command("ffmpeg")
         .arg("-version")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -1226,7 +1226,7 @@ fn build_dl_cmd(
     cookies_browser: Option<&str>,
     allow_playlist: bool,
 ) -> Command {
-    let mut cmd = Command::new("yt-dlp");
+    let mut cmd = crate::tools::tool_command("yt-dlp");
     cmd.args(["-f", "bestaudio/best", "-x", "--audio-format", "m4a"]);
     if has_ffmpeg() {
         cmd.args(["--embed-metadata", "--embed-thumbnail"]);

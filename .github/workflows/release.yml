@@ -1,0 +1,292 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to attach assets to (e.g. v0.2.0)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux:
+    name: Build Linux (AppImage + TUI)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libgtk-3-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libgl1-mesa-dev \
+            pkg-config
+
+      - name: Build workspace (release)
+        run: cargo build --release --workspace
+
+      - name: Package AppImage
+        run: |
+          set -euo pipefail
+          APPDIR="$PWD/AppDir"
+          rm -rf "$APPDIR"
+          mkdir -p "$APPDIR/usr/bin" \
+            "$APPDIR/usr/share/applications" \
+            "$APPDIR/usr/share/icons/hicolor/256x256/apps"
+          cp target/release/saintvinyl "$APPDIR/usr/bin/saintvinyl"
+          cp assets/saintvinyl.desktop "$APPDIR/saintvinyl.desktop"
+          cp assets/saintvinyl.desktop "$APPDIR/usr/share/applications/saintvinyl.desktop"
+          cp assets/saintvinyl.png "$APPDIR/saintvinyl.png"
+          cp assets/saintvinyl.png "$APPDIR/usr/share/icons/hicolor/256x256/apps/saintvinyl.png"
+          cat > "$APPDIR/AppRun" <<'EOF'
+          #!/bin/sh
+          HERE="$(dirname "$(readlink -f "$0")")"
+          export PATH="$HERE/usr/bin:$PATH"
+          exec "$HERE/usr/bin/saintvinyl" "$@"
+          EOF
+          chmod +x "$APPDIR/AppRun"
+          curl -fsSL -o /tmp/appimagetool-x86_64.AppImage \
+            https://github.com/AppImage/AppImageKit/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x /tmp/appimagetool-x86_64.AppImage
+          ARCH=x86_64 /tmp/appimagetool-x86_64.AppImage \
+            --appimage-extract-and-run "$APPDIR" \
+            "$PWD/SaintVinyl-linux-x86_64.AppImage"
+
+      - name: Package TUI tarball
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp target/release/vinyl dist/vinyl
+          tar -czf SaintVinyl-tui-linux-x86_64.tar.gz -C dist vinyl
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: saintvinyl-linux
+          path: |
+            SaintVinyl-linux-x86_64.AppImage
+            SaintVinyl-tui-linux-x86_64.tar.gz
+          if-no-files-found: error
+
+  build-windows:
+    name: Build Windows (portable zip)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build GUI (release)
+        run: cargo build --release -p saintvinyl
+
+      - name: Package portable zip with best-effort mpv
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dist = Join-Path $PWD 'dist'
+          if (Test-Path $dist) { Remove-Item -Recurse -Force $dist }
+          New-Item -ItemType Directory -Force $dist | Out-Null
+          Copy-Item 'target/release/saintvinyl.exe' $dist
+
+          $readme = @"
+          SaintVinyl for Windows (portable)
+          =================================
+          Run saintvinyl.exe to launch the desktop player.
+          MP3, FLAC, OGG, OPUS, WAV, M4A, AAC and SoundCloud links are supported.
+
+          Requirements:
+          - mpv: bundled in this ZIP when available. Otherwise install mpv from
+            https://mpv.io and add it to PATH (or place mpv.exe next to saintvinyl.exe).
+          - yt-dlp + ffmpeg (optional): needed for SoundCloud search/streaming/downloads
+            and embedded cover art. Place them next to saintvinyl.exe or in PATH.
+
+          TUI binary: build from source with `cargo build --release -p vinyl` on Windows.
+          "@
+          Set-Content -Path (Join-Path $dist 'README.txt') -Value $readme -Encoding UTF8
+
+          $mpvDownloaded = $false
+          $tmpRoot = Join-Path $env:RUNNER_TEMP 'saintvinyl-mpv'
+          try {
+            if (Test-Path $tmpRoot) { Remove-Item -Recurse -Force $tmpRoot }
+            New-Item -ItemType Directory -Force $tmpRoot | Out-Null
+
+            $headers = @{ 'User-Agent' = 'SaintVinyl-Release-Build' }
+            $release = Invoke-RestMethod `
+              -Uri 'https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/latest' `
+              -Headers $headers
+            $asset = $release.assets |
+              Where-Object { $_.name -match '^mpv-x86_64-.*\.(7z|zip)$' -and $_.name -notmatch 'dev|v3' } |
+              Select-Object -First 1
+            if (-not $asset) {
+              $asset = $release.assets |
+                Where-Object { $_.name -match '^mpv-x86_64-.*\.(7z|zip)$' } |
+                Select-Object -First 1
+            }
+
+            if ($asset) {
+              $archive = Join-Path $tmpRoot $asset.name
+              Write-Host "Downloading portable mpv: $($asset.name)"
+              Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $archive
+              $extractDir = Join-Path $tmpRoot 'extracted'
+              New-Item -ItemType Directory -Force $extractDir | Out-Null
+              if ($archive -match '\.zip$') {
+                Expand-Archive -Path $archive -DestinationPath $extractDir -Force
+              } else {
+                $sevenZip = (Get-Command 7z -ErrorAction SilentlyContinue).Source
+                if (-not $sevenZip) {
+                  $candidate = Join-Path $env:ProgramFiles '7-Zip\7z.exe'
+                  if (Test-Path $candidate) { $sevenZip = $candidate }
+                }
+                if ($sevenZip) {
+                  & $sevenZip x $archive "-o$extractDir" -y | Out-Null
+                } else {
+                  Write-Warning '7z not available to extract mpv archive'
+                }
+              }
+              $mpvExe = Get-ChildItem $extractDir -Recurse -Filter 'mpv.exe' -ErrorAction SilentlyContinue |
+                Select-Object -First 1
+              if ($mpvExe) {
+                Get-ChildItem $mpvExe.DirectoryName -File | Copy-Item -Destination $dist -Force
+                $mpvDownloaded = $true
+              }
+            } else {
+              Write-Warning 'No portable mpv asset found in latest shinchiro release'
+            }
+          } catch {
+            Write-Warning "Portable mpv download failed (continuing without it): $_"
+          }
+
+          if (-not $mpvDownloaded) {
+            Add-Content -Path (Join-Path $dist 'README.txt') -Encoding UTF8 -Value @"
+
+          NOTE: mpv was not bundled in this build. Install mpv from https://mpv.io
+          and make mpv.exe available in PATH or next to saintvinyl.exe.
+          "@
+          }
+
+          Compress-Archive -Path (Join-Path $dist '*') -DestinationPath 'SaintVinyl-windows-x86_64.zip' -Force
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: saintvinyl-windows
+          path: SaintVinyl-windows-x86_64.zip
+          if-no-files-found: error
+
+  build-macos:
+    name: Build macOS (app + dmg)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build GUI (release)
+        run: cargo build --release -p saintvinyl
+
+      - name: Package SaintVinyl.app and dmg
+        run: |
+          set -euo pipefail
+          APP="SaintVinyl.app"
+          rm -rf "$APP" SaintVinyl.iconset
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+          cp target/release/saintvinyl "$APP/Contents/MacOS/saintvinyl"
+          chmod +x "$APP/Contents/MacOS/saintvinyl"
+
+          mkdir -p SaintVinyl.iconset
+          sips -z 16 16 assets/saintvinyl.png --out SaintVinyl.iconset/icon_16x16.png >/dev/null
+          sips -z 32 32 assets/saintvinyl.png --out SaintVinyl.iconset/icon_16x16@2x.png >/dev/null
+          sips -z 32 32 assets/saintvinyl.png --out SaintVinyl.iconset/icon_32x32.png >/dev/null
+          sips -z 64 64 assets/saintvinyl.png --out SaintVinyl.iconset/icon_32x32@2x.png >/dev/null
+          sips -z 128 128 assets/saintvinyl.png --out SaintVinyl.iconset/icon_128x128.png >/dev/null
+          sips -z 256 256 assets/saintvinyl.png --out SaintVinyl.iconset/icon_128x128@2x.png >/dev/null
+          sips -z 256 256 assets/saintvinyl.png --out SaintVinyl.iconset/icon_256x256.png >/dev/null
+          sips -z 512 512 assets/saintvinyl.png --out SaintVinyl.iconset/icon_256x256@2x.png >/dev/null
+          iconutil -c icns SaintVinyl.iconset -o "$APP/Contents/Resources/saintvinyl.icns"
+
+          VERSION="${GITHUB_REF_NAME#v}"
+          if [ -z "$VERSION" ] || [ "$VERSION" = "$GITHUB_REF_NAME" ] && [ "$GITHUB_REF_TYPE" != "tag" ]; then
+            VERSION="0.2.0"
+          fi
+
+          cat > "$APP/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleDevelopmentRegion</key>
+            <string>en</string>
+            <key>CFBundleDisplayName</key>
+            <string>SaintVinyl</string>
+            <key>CFBundleExecutable</key>
+            <string>saintvinyl</string>
+            <key>CFBundleIconFile</key>
+            <string>saintvinyl</string>
+            <key>CFBundleIdentifier</key>
+            <string>com.saintvinyl.app</string>
+            <key>CFBundleInfoDictionaryVersion</key>
+            <string>6.0</string>
+            <key>CFBundleName</key>
+            <string>SaintVinyl</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>CFBundleShortVersionString</key>
+            <string>${VERSION}</string>
+            <key>CFBundleVersion</key>
+            <string>${VERSION}</string>
+            <key>LSMinimumSystemVersion</key>
+            <string>11.0</string>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+            <key>NSPrincipalClass</key>
+            <string>NSApplication</string>
+          </dict>
+          </plist>
+          EOF
+
+          codesign --force --deep --sign - "$APP" || true
+          hdiutil create -volname "SaintVinyl" -srcfolder "$APP" -ov -format UDZO SaintVinyl-macos-arm64.dmg
+
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: saintvinyl-macos
+          path: SaintVinyl-macos-arm64.dmg
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [build-linux, build-windows, build-macos]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: saintvinyl-*
+          path: dist
+          merge-multiple: true
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          name: SaintVinyl ${{ inputs.tag || github.ref_name }}
+          generate_release_notes: true
+          files: |
+            dist/SaintVinyl-linux-x86_64.AppImage
+            dist/SaintVinyl-tui-linux-x86_64.tar.gz
+            dist/SaintVinyl-windows-x86_64.zip
+            dist/SaintVinyl-macos-arm64.dmg
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

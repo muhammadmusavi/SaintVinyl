@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=SaintVinyl
+GenericName=Music Player
+Comment=Minimal desktop music player with SoundCloud, FFT visualizer and studio FX
+Exec=saintvinyl %U
+Icon=saintvinyl
+Terminal=false
+Categories=AudioVideo;Audio;Player;
+MimeType=audio/mpeg;audio/flac;audio/ogg;audio/opus;audio/wav;audio/x-wav;audio/mp4;audio/aac;audio/webm;x-scheme-handler/soundcloud;
+Keywords=music;audio;player;vinyl;soundcloud;visualizer;
+StartupNotify=true

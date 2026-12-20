@@ -4,7 +4,7 @@ use std::f64::consts::PI;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::{Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
 
@@ -119,19 +119,9 @@ impl AcousticProfile {
     }
 }
 
-/// مسیر پایه کش vinyl: $XDG_CACHE_HOME/vinyl یا ~/.cache/vinyl
+/// Base cache directory for vinyl (platform-aware via dirs + env fallbacks).
 fn vinyl_cache_dir() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
-        if !xdg.trim().is_empty() {
-            return PathBuf::from(xdg).join("vinyl");
-        }
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        if !home.trim().is_empty() {
-            return PathBuf::from(home).join(".cache").join("vinyl");
-        }
-    }
-    std::env::temp_dir().join("vinyl_cache")
+    crate::tools::cache_dir()
 }
 
 fn ir_cache_dir() -> PathBuf {
@@ -201,7 +191,7 @@ fn file_cache_key(path: &Path) -> Option<String> {
 fn decode_probe_pcm(path: &Path, start_sec: u32, dur_sec: u32) -> Option<Vec<f32>> {
     let ss = start_sec.to_string();
     let dur = dur_sec.to_string();
-    let out = Command::new("ffmpeg")
+    let out = crate::tools::tool_command("ffmpeg")
         .args(["-v", "error", "-nostdin", "-ss", &ss, "-t", &dur, "-i"])
         .arg(path)
         .args(["-vn", "-ac", "1", "-ar", "16000", "-f", "f32le", "pipe:1"])

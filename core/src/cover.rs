@@ -3,7 +3,7 @@ use image::ImageReader;
 use std::collections::{HashMap, VecDeque};
 use std::io::Cursor;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::Arc;
 use std::thread;
@@ -59,11 +59,17 @@ impl CoverManager {
         self.inflight_key = Some(key_own.clone());
 
         thread::spawn(move || {
-            let decoded = if is_url {
-                fetch_url_cover(&key_own, hint_own.as_deref())
-            } else {
-                fetch_local_cover(Path::new(&key_own))
-            };
+            let decoded = load_disk_cover(&key_own).or_else(|| {
+                let fetched = if is_url {
+                    fetch_url_cover(&key_own, hint_own.as_deref())
+                } else {
+                    fetch_local_cover(Path::new(&key_own))
+                };
+                if let Some(ref data) = fetched {
+                    save_disk_cover(&key_own, data);
+                }
+                fetched
+            });
             let _ = tx.send((key_own, decoded));
         });
 
@@ -104,6 +110,52 @@ impl CoverManager {
     }
 }
 
+fn cover_cache_path(key: &str) -> std::path::PathBuf {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in key.bytes() {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    crate::tools::cache_dir()
+        .join("covers")
+        .join(format!("{hash:016x}.rgba"))
+}
+
+fn load_disk_cover(key: &str) -> Option<Arc<CoverData>> {
+    let bytes = std::fs::read(cover_cache_path(key)).ok()?;
+    if bytes.len() < 8 {
+        return None;
+    }
+    let width = u32::from_le_bytes(bytes[0..4].try_into().ok()?) as usize;
+    let height = u32::from_le_bytes(bytes[4..8].try_into().ok()?) as usize;
+    let rgba = &bytes[8..];
+    if width == 0 || height == 0 || rgba.len() != width * height * 4 {
+        return None;
+    }
+    Some(Arc::new(CoverData {
+        rgba: rgba.to_vec(),
+        width,
+        height,
+    }))
+}
+
+fn save_disk_cover(key: &str, data: &CoverData) {
+    let path = cover_cache_path(key);
+    if let Some(parent) = path.parent() {
+        if std::fs::create_dir_all(parent).is_err() {
+            return;
+        }
+    }
+    let mut out = Vec::with_capacity(8 + data.rgba.len());
+    out.extend_from_slice(&(data.width as u32).to_le_bytes());
+    out.extend_from_slice(&(data.height as u32).to_le_bytes());
+    out.extend_from_slice(&data.rgba);
+    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    if std::fs::write(&tmp, out).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
 fn decode_square_cover(bytes: &[u8]) -> Option<Arc<CoverData>> {
     if bytes.len() < 128 {
         return None;
@@ -139,7 +191,7 @@ fn decode_square_cover(bytes: &[u8]) -> Option<Arc<CoverData>> {
 }
 
 fn curl_bytes(url: &str) -> Option<Vec<u8>> {
-    let out = Command::new("curl")
+    let out = crate::tools::tool_command("curl")
         .args(["-fsSL", "--max-time", "8", url])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -156,7 +208,7 @@ fn fetch_url_cover(track_url: &str, hint: Option<&str>) -> Option<Arc<CoverData>
     let thumb_url = match hint {
         Some(u) if u.starts_with("http") => u.to_string(),
         _ => {
-            let out = Command::new("yt-dlp")
+            let out = crate::tools::tool_command("yt-dlp")
                 .args(["--get-thumbnail", "--no-warnings", "--quiet", track_url])
                 .stdin(Stdio::null())
                 .stderr(Stdio::null())
@@ -188,7 +240,7 @@ fn fetch_url_cover(track_url: &str, hint: Option<&str>) -> Option<Arc<CoverData>
 
 fn fetch_local_cover(path: &Path) -> Option<Arc<CoverData>> {
     // 1. Embedded cover art via ffmpeg
-    if let Ok(out) = Command::new("ffmpeg")
+    if let Ok(out) = crate::tools::tool_command("ffmpeg")
         .args(["-v", "error", "-i"])
         .arg(path)
         .args([

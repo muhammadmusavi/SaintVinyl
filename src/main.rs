@@ -1,13 +1,7 @@
-mod audio;
-mod cover;
-mod dsp;
+#[cfg(target_os = "linux")]
 mod mpris;
-mod mpv;
 mod render;
-mod soundcloud;
 
-use audio::AudioAnalyzer;
-use cover::CoverManager;
 use crossterm::cursor::{Hide, Show};
 use crossterm::event::{
     self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
@@ -18,256 +12,45 @@ use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, size, window_size, EnterAlternateScreen,
     LeaveAlternateScreen,
 };
-use dsp::{AcousticProfile, AudioFxPreset};
+#[cfg(target_os = "linux")]
 use mpris::{MprisBridge, MprisUpdate, RemoteCommand};
-use mpv::{MpvBackend, MpvSnapshot};
-use render::{
-    kitty_delete_all, pick_theme_for_key, AudioVisualState, KittyRenderer, Theme, H, THEMES, W,
+use render::{kitty_delete_all, KittyRenderer};
+use std::env;
+use std::fs;
+#[cfg(unix)]
+use std::io::Read;
+use std::io::{self, Write};
+#[cfg(unix)]
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
+use std::process::{Command, Stdio};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+#[cfg(unix)]
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use vinyl_core::audio::AudioAnalyzer;
+use vinyl_core::cover::CoverManager;
+use vinyl_core::dsp::{self, AcousticProfile, AudioFxPreset};
+use vinyl_core::model::{
+    expand_tilde, fmt_time, is_audio_file, music_home_dir, natural_cmp, persian_layout_to_ascii,
+    scan_audio_dir, DirEntry, NextCtx, PrefetchState, RepeatMode, Track, TrackSource,
 };
-use soundcloud::{
+use vinyl_core::mpv::{MpvBackend, MpvSnapshot};
+use vinyl_core::soundcloud::{
     download_cli, is_soundcloud_url, search_sync, spawn_download, spawn_resolve_playlist,
     spawn_resolve_stream_url, spawn_search, ScTrack,
 };
-use std::cmp::Ordering;
-use std::env;
-use std::fs;
-use std::io::{self, Read, Write};
-use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-
-const AUDIO_EXTS: &[&str] = &[
-    "mp3", "flac", "ogg", "opus", "wav", "m4a", "aac", "wma", "webm",
-];
-
-const TEXT_MAIN: [u8; 3] = [242, 242, 246];
-const TEXT_DIM: [u8; 3] = [118, 118, 130];
-const BORDER_DIM: [u8; 3] = [44, 44, 56];
-const ROW_SEL_BG: [u8; 3] = [26, 26, 34];
+use vinyl_core::visual::{
+    pick_theme_for_key, AudioVisualState, Theme, BORDER_DIM, H, ROW_SEL_BG, TEXT_DIM, TEXT_MAIN,
+    THEMES, W,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Queue,
     Files,
     SoundCloud,
-}
-
-/// منبع «ترک بعدی» برای prefetch: صف اصلی یا نتایج تب SoundCloud.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum NextCtx {
-    Queue,
-    Sc,
-}
-
-enum PrefetchState {
-    Idle,
-    Resolving {
-        for_serial: u64,
-        ctx: NextCtx,
-        next_idx: usize,
-        orig_url: String,
-        rx: Receiver<Option<String>>,
-    },
-    Ready {
-        for_serial: u64,
-        ctx: NextCtx,
-        next_idx: usize,
-        orig_url: String,
-    },
-    Attempted {
-        for_serial: u64,
-        ctx: NextCtx,
-        next_idx: usize,
-        orig_url: String,
-    },
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum RepeatMode {
-    Off,
-    All,
-    One,
-}
-
-impl RepeatMode {
-    fn next(self) -> Self {
-        match self {
-            Self::Off => Self::All,
-            Self::All => Self::One,
-            Self::One => Self::Off,
-        }
-    }
-    fn label(self) -> &'static str {
-        match self {
-            Self::Off => "OFF",
-            Self::All => "ALL",
-            Self::One => "ONE",
-        }
-    }
-}
-
-#[derive(Clone)]
-enum TrackSource {
-    Local(PathBuf),
-    Url(String),
-}
-
-#[derive(Clone)]
-struct Track {
-    title: String,
-    artist: Option<String>,
-    source: TrackSource,
-    duration: Option<f64>,
-    thumbnail: Option<String>,
-}
-
-impl Track {
-    fn from_path(path: PathBuf) -> Self {
-        let stem = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("Unknown")
-            .replace('_', " ")
-            .trim()
-            .to_string();
-        let title = if stem.is_empty() {
-            path.file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("Unknown")
-                .to_string()
-        } else {
-            stem
-        };
-        Self {
-            title,
-            artist: None,
-            source: TrackSource::Local(path),
-            duration: None,
-            thumbnail: None,
-        }
-    }
-
-    fn from_sc(sc: ScTrack) -> Self {
-        Self {
-            title: sc.title,
-            artist: Some(sc.artist),
-            source: TrackSource::Url(sc.url),
-            duration: sc.duration,
-            thumbnail: sc.thumbnail,
-        }
-    }
-
-    fn target(&self) -> String {
-        match &self.source {
-            TrackSource::Local(p) => p.to_string_lossy().into_owned(),
-            TrackSource::Url(u) => u.clone(),
-        }
-    }
-
-    fn is_url(&self) -> bool {
-        matches!(self.source, TrackSource::Url(_))
-    }
-
-    fn display_name(&self) -> String {
-        match &self.artist {
-            Some(a) if !a.is_empty() => format!("{} — {}", a, self.title),
-            _ => self.title.clone(),
-        }
-    }
-}
-
-#[derive(Clone)]
-struct DirEntry {
-    label: String,
-    path: PathBuf,
-    is_dir: bool,
-    is_parent: bool,
-}
-
-#[derive(Eq, PartialEq)]
-enum NatPart {
-    Num(u64),
-    Text(String),
-}
-
-fn natural_parts(s: &str) -> Vec<NatPart> {
-    let lower = s.to_lowercase();
-    let mut parts = Vec::new();
-    let mut buf = String::new();
-    let mut in_num = false;
-    for ch in lower.chars() {
-        let d = ch.is_ascii_digit();
-        if !buf.is_empty() && d != in_num {
-            if in_num {
-                parts.push(NatPart::Num(buf.parse().unwrap_or(u64::MAX)));
-            } else {
-                parts.push(NatPart::Text(std::mem::take(&mut buf)));
-            }
-            buf.clear();
-        }
-        in_num = d;
-        buf.push(ch);
-    }
-    if !buf.is_empty() {
-        if in_num {
-            parts.push(NatPart::Num(buf.parse().unwrap_or(u64::MAX)));
-        } else {
-            parts.push(NatPart::Text(buf));
-        }
-    }
-    parts
-}
-
-fn natural_cmp(a: &str, b: &str) -> Ordering {
-    let pa = natural_parts(a);
-    let pb = natural_parts(b);
-    for (x, y) in pa.iter().zip(pb.iter()) {
-        let ord = match (x, y) {
-            (NatPart::Num(n1), NatPart::Num(n2)) => n1.cmp(n2),
-            (NatPart::Text(t1), NatPart::Text(t2)) => t1.cmp(t2),
-            (NatPart::Num(_), NatPart::Text(_)) => Ordering::Less,
-            (NatPart::Text(_), NatPart::Num(_)) => Ordering::Greater,
-        };
-        if ord != Ordering::Equal {
-            return ord;
-        }
-    }
-    pa.len().cmp(&pb.len())
-}
-
-fn is_audio_file(path: &Path) -> bool {
-    if !path.is_file() {
-        return false;
-    }
-    path.extension()
-        .and_then(|e| e.to_str())
-        .map(|e| AUDIO_EXTS.contains(&e.to_lowercase().as_str()))
-        .unwrap_or(false)
-}
-
-fn scan_audio_dir(dir: &Path) -> Vec<PathBuf> {
-    let Ok(rd) = fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut files: Vec<PathBuf> = rd
-        .filter_map(|e| e.ok().map(|x| x.path()))
-        .filter(|p| is_audio_file(p))
-        .collect();
-    files.sort_by(|a, b| {
-        let an = a.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        let bn = b.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        natural_cmp(an, bn)
-    });
-    files
-}
-
-fn music_home_dir() -> PathBuf {
-    env::var("HOME")
-        .map(|h| PathBuf::from(h).join("Music"))
-        .unwrap_or_else(|_| PathBuf::from("."))
 }
 
 fn is_combining(ch: char) -> bool {
@@ -344,24 +127,6 @@ fn pad_center(s: &str, width: usize) -> String {
     format!("{}{clipped}{}", " ".repeat(left), " ".repeat(rem - left))
 }
 
-fn fmt_time(sec: Option<f64>) -> String {
-    let Some(s) = sec else {
-        return "00:00".to_string();
-    };
-    if !s.is_finite() || s < 0.0 {
-        return "00:00".to_string();
-    }
-    let total = s as u64;
-    let h = total / 3600;
-    let m = (total % 3600) / 60;
-    let ss = total % 60;
-    if h > 0 {
-        format!("{h}:{m:02}:{ss:02}")
-    } else {
-        format!("{m:02}:{ss:02}")
-    }
-}
-
 fn fg(c: [u8; 3]) -> String {
     format!("\x1b[38;2;{};{};{}m", c[0], c[1], c[2])
 }
@@ -410,6 +175,7 @@ fn is_stacked_layout(cols: u16, rows_h: u16, cw: f32, ch: f32) -> bool {
 
 struct TuiGuard {
     active: bool,
+    #[cfg(target_os = "linux")]
     opaque_bg: bool,
 }
 
@@ -424,6 +190,7 @@ impl TuiGuard {
         out.flush()?;
         Ok(Self {
             active: true,
+            #[cfg(target_os = "linux")]
             opaque_bg,
         })
     }
@@ -439,6 +206,7 @@ impl TuiGuard {
         }
     }
 
+    #[cfg(target_os = "linux")]
     fn resume(&mut self) {
         if !self.active {
             let _ = enable_raw_mode();
@@ -646,8 +414,10 @@ struct App {
     theme_override: Option<usize>,
     consecutive_errors: usize,
 
+    #[cfg(target_os = "linux")]
     mpris: Option<MprisBridge>,
     track_serial: u64,
+    #[cfg(target_os = "linux")]
     mpris_track_id: String,
 
     browse_dir: PathBuf,
@@ -701,6 +471,7 @@ impl App {
         // ویژوال‌ایزر به‌صورت پیش‌فرض خاموش است؛ پس کاور از ابتدا در حالت بزرگ/استاتیک قرار می‌گیرد.
         let mut renderer = KittyRenderer::new();
         renderer.set_vis_expanded(true);
+        #[cfg(target_os = "linux")]
         let mpris = MprisBridge::start().ok();
         let (ipc_rx, ipc_path) = start_ipc_listener();
         let default_dir = {
@@ -737,8 +508,10 @@ impl App {
             theme_override: cfg.theme_override,
             consecutive_errors: 0,
 
+            #[cfg(target_os = "linux")]
             mpris,
             track_serial: 0,
+            #[cfg(target_os = "linux")]
             mpris_track_id: String::new(),
 
             browse_dir: default_dir,
@@ -1164,7 +937,10 @@ impl App {
         self.queue_cursor = new_idx;
         self.marquee_t = 0.0;
         self.track_serial = self.track_serial.wrapping_add(1);
-        self.mpris_track_id = format!("/com/vinyl/track/{}", self.track_serial);
+        #[cfg(target_os = "linux")]
+        {
+            self.mpris_track_id = format!("/com/vinyl/track/{}", self.track_serial);
+        }
         self.consecutive_errors = 0;
         // اگر پروفایل آکوستیک عوض شده (مثلاً از فایل محلی به SoundCloud یا برعکس)،
         // گراف لازم را ست می‌کنیم؛ در حالت SC→SC دست به af نمی‌زنیم تا گپ صوتی نباشد.
@@ -1305,7 +1081,10 @@ impl App {
         self.queue_cursor = i;
         self.marquee_t = 0.0;
         self.track_serial = self.track_serial.wrapping_add(1);
-        self.mpris_track_id = format!("/com/vinyl/track/{}", self.track_serial);
+        #[cfg(target_os = "linux")]
+        {
+            self.mpris_track_id = format!("/com/vinyl/track/{}", self.track_serial);
+        }
         let target = self.queue[i].target();
         let title = self.queue[i].title.clone();
         // اگر FX فعال است، پروفایل ترک جدید را پیش از load محاسبه و IR/گراف همان ترک
@@ -1736,6 +1515,7 @@ impl App {
         }
     }
 
+    #[cfg(target_os = "linux")]
     fn launch_yazi(&mut self, guard: &mut TuiGuard) {
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1936,7 +1716,7 @@ impl App {
         }
     }
 
-    fn handle_key(&mut self, ev: KeyEvent, snap: &MpvSnapshot, guard: &mut TuiGuard) {
+    fn handle_key(&mut self, ev: KeyEvent, snap: &MpvSnapshot, _guard: &mut TuiGuard) {
         if ev.kind == KeyEventKind::Release {
             return;
         }
@@ -1986,7 +1766,8 @@ impl App {
                     self.mpv.toggle_pause();
                 }
             }
-            KeyCode::Char('y') | KeyCode::Char('Y') => self.launch_yazi(guard),
+            #[cfg(target_os = "linux")]
+            KeyCode::Char('y') | KeyCode::Char('Y') => self.launch_yazi(_guard),
             KeyCode::Char('w') | KeyCode::Char('W') => self.trigger_download_selected(),
             KeyCode::Char('/') => {
                 self.tab = Tab::SoundCloud;
@@ -3173,6 +2954,7 @@ impl App {
         out
     }
 
+    #[cfg(target_os = "linux")]
     fn apply_remote(&mut self, cmd: RemoteCommand, snap: &mut MpvSnapshot) {
         match cmd {
             RemoteCommand::PlayPause => {
@@ -3254,6 +3036,7 @@ impl App {
         }
     }
 
+    #[cfg(target_os = "linux")]
     fn sync_mpris(&mut self, snap: &MpvSnapshot) {
         if self.mpris.is_none() {
             return;
@@ -3401,18 +3184,22 @@ impl App {
                 snap = self.mpv.snapshot();
             }
 
-            let remote_cmds = self
-                .mpris
-                .as_ref()
-                .map(|m| m.drain_commands())
-                .unwrap_or_default();
-            if !remote_cmds.is_empty() {
-                for cmd in remote_cmds {
-                    self.apply_remote(cmd, &mut snap);
+            #[cfg(target_os = "linux")]
+            {
+                let remote_cmds = self
+                    .mpris
+                    .as_ref()
+                    .map(|m| m.drain_commands())
+                    .unwrap_or_default();
+                if !remote_cmds.is_empty() {
+                    for cmd in remote_cmds {
+                        self.apply_remote(cmd, &mut snap);
+                    }
+                    snap = self.mpv.snapshot();
                 }
-                snap = self.mpv.snapshot();
             }
             self.maybe_start_prefetch(&snap);
+            #[cfg(target_os = "linux")]
             self.sync_mpris(&snap);
 
             let playing = !snap.idle && !snap.paused && self.current_track().is_some();
@@ -3447,6 +3234,7 @@ impl App {
     }
 }
 
+#[cfg(unix)]
 fn ipc_socket_path() -> PathBuf {
     if let Ok(dir) = env::var("XDG_RUNTIME_DIR") {
         if !dir.is_empty() {
@@ -3457,6 +3245,7 @@ fn ipc_socket_path() -> PathBuf {
     PathBuf::from(format!("/tmp/vinyl_{user}.sock"))
 }
 
+#[cfg(unix)]
 fn try_replace_running_instance(targets: &[String]) -> bool {
     let path = ipc_socket_path();
     let Ok(mut stream) = UnixStream::connect(&path) else {
@@ -3485,16 +3274,20 @@ fn try_replace_running_instance(targets: &[String]) -> bool {
         return false;
     }
     let _ = stream.flush();
-    // تلاش برای آوردن پنجره‌ی موجود به جلو (Hyprland)
-    let _ = Command::new("hyprctl")
-        .args(["dispatch", "focuswindow", "title:Vinyl"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    // Bring the existing window to the front (Hyprland only).
+    #[cfg(target_os = "linux")]
+    {
+        let _ = Command::new("hyprctl")
+            .args(["dispatch", "focuswindow", "title:Vinyl"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
     true
 }
 
+#[cfg(unix)]
 fn start_ipc_listener() -> (Option<Receiver<Vec<String>>>, Option<PathBuf>) {
     let path = ipc_socket_path();
     if UnixStream::connect(&path).is_ok() {
@@ -3543,6 +3336,16 @@ fn start_ipc_listener() -> (Option<Receiver<Vec<String>>>, Option<PathBuf>) {
         }
     });
     (Some(rx), Some(path))
+}
+
+#[cfg(not(unix))]
+fn try_replace_running_instance(_targets: &[String]) -> bool {
+    false
+}
+
+#[cfg(not(unix))]
+fn start_ipc_listener() -> (Option<Receiver<Vec<String>>>, Option<PathBuf>) {
+    (None, None)
 }
 
 fn hex_digit(b: u8) -> Option<u8> {
@@ -3761,68 +3564,6 @@ fn parse_dropped_entries(raw: &str) -> Vec<String> {
         return words;
     }
     lines
-}
-
-fn expand_tilde(raw: &str) -> PathBuf {
-    if let Some(rest) = raw.strip_prefix("~/") {
-        if let Ok(home) = env::var("HOME") {
-            return PathBuf::from(home).join(rest);
-        }
-    }
-    PathBuf::from(raw)
-}
-
-/// نگاشت حروف و ارقام چیدمان فارسی (ISIRI 9147 / XKB ir(pes) و ir(winkeys)) به کلید انگلیسی معادل
-fn persian_layout_to_ascii(c: char) -> Option<char> {
-    let mapped = match c {
-        'ض' => 'q',
-        'ص' => 'w',
-        'ث' => 'e',
-        'ق' => 'r',
-        'ف' => 't',
-        'غ' => 'y',
-        'ع' => 'u',
-        'ه' | 'ۀ' => 'i',
-        'خ' => 'o',
-        'ح' => 'p',
-        'ج' => '[',
-        'چ' => ']',
-        'ش' => 'a',
-        'س' => 's',
-        'ی' | 'ي' | 'ى' => 'd',
-        'ب' => 'f',
-        'ل' => 'g',
-        'ا' | 'آ' | 'أ' | 'إ' => 'h',
-        'ت' | 'ة' => 'j',
-        'ن' => 'k',
-        'م' => 'l',
-        'ک' | 'ك' => ';',
-        'گ' => '\'',
-        'ظ' => 'z',
-        'ط' => 'x',
-        'ز' => 'c',
-        'ر' => 'v',
-        'ذ' => 'b',
-        'د' => 'n',
-        'پ' => 'm',
-        'و' => ',',
-        '۱' | '١' => '1',
-        '۲' | '٢' => '2',
-        '۳' | '٣' => '3',
-        '۴' | '٤' => '4',
-        '۵' | '٥' => '5',
-        '۶' | '٦' => '6',
-        '۷' | '٧' => '7',
-        '۸' | '٨' => '8',
-        '۹' | '٩' => '9',
-        '۰' | '٠' => '0',
-        '،' | '٬' => ',',
-        '؛' => ';',
-        '؟' => '?',
-        '٫' => '.',
-        _ => return None,
-    };
-    Some(mapped)
 }
 
 fn main() {

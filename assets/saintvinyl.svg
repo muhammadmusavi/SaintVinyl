@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <defs>
+    <radialGradient id="bg" cx="50%" cy="42%" r="65%">
+      <stop offset="0%" stop-color="#15151d"/>
+      <stop offset="100%" stop-color="#050508"/>
+    </radialGradient>
+    <radialGradient id="vinyl" cx="38%" cy="32%" r="75%">
+      <stop offset="0%" stop-color="#2c2c38"/>
+      <stop offset="48%" stop-color="#16161e"/>
+      <stop offset="100%" stop-color="#09090d"/>
+    </radialGradient>
+    <radialGradient id="sheen" cx="35%" cy="28%" r="70%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.20"/>
+      <stop offset="55%" stop-color="#ffffff" stop-opacity="0.03"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+
+  <rect width="256" height="256" rx="56" fill="url(#bg)"/>
+  <rect x="8" y="8" width="240" height="240" rx="50" fill="none" stroke="#2c2c38" stroke-width="2"/>
+
+  <!-- vinyl disc -->
+  <circle cx="128" cy="128" r="96" fill="url(#vinyl)" stroke="#3a3a48" stroke-width="2"/>
+  <circle cx="128" cy="128" r="86" fill="none" stroke="#262630" stroke-width="1.5"/>
+  <circle cx="128" cy="128" r="76" fill="none" stroke="#30303d" stroke-width="1.5"/>
+  <circle cx="128" cy="128" r="66" fill="none" stroke="#22222c" stroke-width="1.5"/>
+  <circle cx="128" cy="128" r="56" fill="none" stroke="#343442" stroke-width="1.5"/>
+  <circle cx="128" cy="128" r="96" fill="url(#sheen)"/>
+
+  <!-- accent label -->
+  <circle cx="128" cy="128" r="36" fill="#ee545c"/>
+  <circle cx="128" cy="128" r="31" fill="none" stroke="#000000" stroke-opacity="0.22" stroke-width="1.5"/>
+  <path d="M111 133c6-15 15-22 26-25-2 11-9 20-23 29l-3-4z" fill="#0b0b10" opacity="0.88"/>
+  <circle cx="128" cy="128" r="7" fill="#050508"/>
+  <circle cx="128" cy="128" r="2.5" fill="#3a3a48"/>
+</svg>

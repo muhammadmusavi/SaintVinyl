@@ -1,13 +1,19 @@
+use crate::tools::tool_command;
 use serde_json::{json, Value};
 use std::fs;
-use std::io::{BufRead, BufReader, ErrorKind, Write};
-use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+#[cfg(unix)]
+use std::io::{BufRead, BufReader, ErrorKind, Write};
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
+#[cfg(windows)]
+use std::os::windows::ffi::OsStrExt;
 
 #[derive(Clone, Debug)]
 pub struct MpvSnapshot {
@@ -39,7 +45,10 @@ struct MpvState {
 pub struct MpvBackend {
     tmpdir: PathBuf,
     child: Child,
+    #[cfg(unix)]
     writer: Arc<Mutex<UnixStream>>,
+    #[cfg(windows)]
+    writer_tx: std::sync::mpsc::Sender<String>,
     state: Arc<Mutex<MpvState>>,
     stop_flag: Arc<AtomicBool>,
     req_id: Mutex<u64>,
@@ -54,9 +63,17 @@ impl MpvBackend {
         let tmpdir =
             std::env::temp_dir().join(format!("vinyl_rs_{}_{}", std::process::id(), stamp));
         fs::create_dir_all(&tmpdir).map_err(|e| format!("Failed to create temp dir: {e}"))?;
-        let sock_path = tmpdir.join("mpv.sock");
 
-        let mut cmd = Command::new("mpv");
+        #[cfg(unix)]
+        let ipc_path = tmpdir.join("mpv.sock");
+        #[cfg(windows)]
+        let ipc_path = PathBuf::from(format!(
+            r"\\.\pipe\saintvinyl_{}_{}",
+            std::process::id(),
+            stamp
+        ));
+
+        let mut cmd = tool_command("mpv");
         cmd.args([
             "--no-video",
             "--no-terminal",
@@ -73,7 +90,7 @@ impl MpvBackend {
             "--demuxer-max-bytes=4MiB",
             "--volume=80",
         ]);
-        cmd.arg(format!("--input-ipc-server={}", sock_path.display()));
+        cmd.arg(format!("--input-ipc-server={}", ipc_path.display()));
         if let Some(browser) = cookies_browser {
             cmd.arg(format!("--ytdl-raw-options=cookies-from-browser={browser}"));
         }
@@ -83,41 +100,11 @@ impl MpvBackend {
 
         let mut child = cmd.spawn().map_err(|e| {
             let _ = fs::remove_dir_all(&tmpdir);
-            if e.kind() == ErrorKind::NotFound {
-                "mpv not found! Install it on Arch with: sudo pacman -S mpv".to_string()
+            if e.kind() == std::io::ErrorKind::NotFound {
+                "mpv not found! Install mpv (e.g. sudo pacman -S mpv, brew install mpv, or place mpv.exe next to saintvinyl.exe)".to_string()
             } else {
                 format!("Failed to start mpv: {e}")
             }
-        })?;
-
-        let deadline = Instant::now() + Duration::from_secs(4);
-        while Instant::now() < deadline {
-            if sock_path.exists() {
-                break;
-            }
-            thread::sleep(Duration::from_millis(25));
-        }
-        if !sock_path.exists() {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = fs::remove_dir_all(&tmpdir);
-            return Err("Timed out waiting for mpv IPC socket.".to_string());
-        }
-
-        let stream = UnixStream::connect(&sock_path).map_err(|e| {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = fs::remove_dir_all(&tmpdir);
-            format!("Failed to connect to mpv socket: {e}")
-        })?;
-        stream
-            .set_read_timeout(Some(Duration::from_millis(250)))
-            .ok();
-        let reader_stream = stream.try_clone().map_err(|e| {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = fs::remove_dir_all(&tmpdir);
-            format!("Failed to clone mpv socket: {e}")
         })?;
 
         let state = Arc::new(Mutex::new(MpvState {
@@ -134,34 +121,181 @@ impl MpvBackend {
         }));
         let stop_flag = Arc::new(AtomicBool::new(false));
 
-        let st_clone = Arc::clone(&state);
-        let stop_clone = Arc::clone(&stop_flag);
-        thread::spawn(move || {
-            let mut reader = BufReader::new(reader_stream);
-            let mut line = String::new();
-            while !stop_clone.load(Ordering::Relaxed) {
-                match reader.read_line(&mut line) {
-                    Ok(0) => break,
-                    Ok(_) => {
-                        if let Ok(val) = serde_json::from_str::<Value>(&line) {
-                            handle_event(&val, &st_clone);
-                        }
-                        line.clear();
-                    }
-                    Err(e)
-                        if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut =>
-                    {
-                        continue;
-                    }
-                    Err(_) => break,
-                }
+        #[cfg(unix)]
+        let writer = {
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while Instant::now() < deadline && !ipc_path.exists() {
+                thread::sleep(Duration::from_millis(25));
             }
-        });
+            if !ipc_path.exists() {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = fs::remove_dir_all(&tmpdir);
+                return Err("Timed out waiting for mpv IPC socket.".to_string());
+            }
+
+            let stream = UnixStream::connect(&ipc_path).map_err(|e| {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = fs::remove_dir_all(&tmpdir);
+                format!("Failed to connect to mpv socket: {e}")
+            })?;
+            stream
+                .set_read_timeout(Some(Duration::from_millis(250)))
+                .ok();
+            let reader_stream = stream.try_clone().map_err(|e| {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = fs::remove_dir_all(&tmpdir);
+                format!("Failed to clone mpv socket: {e}")
+            })?;
+
+            let st_clone = Arc::clone(&state);
+            let stop_clone = Arc::clone(&stop_flag);
+            thread::spawn(move || {
+                let mut reader = BufReader::new(reader_stream);
+                let mut line = String::new();
+                while !stop_clone.load(Ordering::Relaxed) {
+                    match reader.read_line(&mut line) {
+                        Ok(0) => break,
+                        Ok(_) => {
+                            if let Ok(val) = serde_json::from_str::<Value>(&line) {
+                                handle_event(&val, &st_clone);
+                            }
+                            line.clear();
+                        }
+                        Err(e)
+                            if e.kind() == ErrorKind::WouldBlock
+                                || e.kind() == ErrorKind::TimedOut =>
+                        {
+                            continue;
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Arc::new(Mutex::new(stream))
+        };
+
+        #[cfg(windows)]
+        let writer_tx = {
+            use windows_sys::Win32::Foundation::{
+                CloseHandle, GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE,
+            };
+            use windows_sys::Win32::Storage::FileSystem::{
+                CreateFileW, ReadFile, WriteFile, OPEN_EXISTING,
+            };
+            use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+
+            let wide: Vec<u16> = ipc_path
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let deadline = Instant::now() + Duration::from_secs(4);
+            let mut handle = INVALID_HANDLE_VALUE;
+            while Instant::now() < deadline {
+                let h = unsafe {
+                    CreateFileW(
+                        wide.as_ptr(),
+                        GENERIC_READ | GENERIC_WRITE,
+                        0,
+                        std::ptr::null(),
+                        OPEN_EXISTING,
+                        0,
+                        std::ptr::null_mut(),
+                    )
+                };
+                if h != INVALID_HANDLE_VALUE {
+                    handle = h;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            if handle == INVALID_HANDLE_VALUE {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = fs::remove_dir_all(&tmpdir);
+                return Err("Timed out waiting for mpv IPC pipe.".to_string());
+            }
+
+            let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<String>();
+            let stop_clone = Arc::clone(&stop_flag);
+            let st_clone = Arc::clone(&state);
+            let handle_val = handle as usize;
+            thread::spawn(move || {
+                let handle = handle_val as windows_sys::Win32::Foundation::HANDLE;
+                let mut pending: Vec<u8> = Vec::new();
+                let mut read_buf = [0u8; 4096];
+                while !stop_clone.load(Ordering::Relaxed) {
+                    while let Ok(payload) = cmd_rx.try_recv() {
+                        let bytes = payload.as_bytes();
+                        let mut written: u32 = 0;
+                        let ok = unsafe {
+                            WriteFile(
+                                handle,
+                                bytes.as_ptr(),
+                                bytes.len() as u32,
+                                &mut written,
+                                std::ptr::null_mut(),
+                            )
+                        };
+                        if ok == 0 {
+                            break;
+                        }
+                    }
+
+                    let mut avail: u32 = 0;
+                    let peek = unsafe {
+                        PeekNamedPipe(
+                            handle,
+                            std::ptr::null_mut(),
+                            0,
+                            std::ptr::null_mut(),
+                            &mut avail,
+                            std::ptr::null_mut(),
+                        )
+                    };
+                    if peek != 0 && avail > 0 {
+                        let to_read = avail.min(read_buf.len() as u32);
+                        let mut got: u32 = 0;
+                        let ok = unsafe {
+                            ReadFile(
+                                handle,
+                                read_buf.as_mut_ptr(),
+                                to_read,
+                                &mut got,
+                                std::ptr::null_mut(),
+                            )
+                        };
+                        if ok != 0 && got > 0 {
+                            pending.extend_from_slice(&read_buf[..got as usize]);
+                            while let Some(pos) = pending.iter().position(|&b| b == b'\n') {
+                                let line_bytes: Vec<u8> = pending.drain(..=pos).collect();
+                                if let Ok(line) = std::str::from_utf8(&line_bytes) {
+                                    if let Ok(val) = serde_json::from_str::<Value>(line.trim()) {
+                                        handle_event(&val, &st_clone);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    thread::sleep(Duration::from_millis(12));
+                }
+                unsafe {
+                    CloseHandle(handle);
+                }
+            });
+            cmd_tx
+        };
 
         let backend = Self {
             tmpdir,
             child,
-            writer: Arc::new(Mutex::new(stream)),
+            #[cfg(unix)]
+            writer,
+            #[cfg(windows)]
+            writer_tx,
             state,
             stop_flag,
             req_id: Mutex::new(1),
@@ -191,9 +325,16 @@ impl MpvBackend {
             cur
         };
         let payload = format!("{}\n", json!({ "command": command, "request_id": id }));
-        if let Ok(mut w) = self.writer.lock() {
-            let _ = w.write_all(payload.as_bytes());
-            let _ = w.flush();
+        #[cfg(unix)]
+        {
+            if let Ok(mut w) = self.writer.lock() {
+                let _ = w.write_all(payload.as_bytes());
+                let _ = w.flush();
+            }
+        }
+        #[cfg(windows)]
+        {
+            let _ = self.writer_tx.send(payload);
         }
     }
 
@@ -238,12 +379,12 @@ impl MpvBackend {
         self.send(json!(["cycle", "mute"]));
     }
 
-    /// افزودن یک URL به انتهای پلی‌لیست داخلی mpv (برای prefetch ترک بعدی).
+    /// Append a URL to mpv's internal playlist (for prefetching the next track).
     pub fn append_url(&self, url: &str) {
         self.send(json!(["loadfile", url, "append"]));
     }
 
-    /// رفتن فوری به ورودی بعدی پلی‌لیست mpv (برای اسکیپ آنی از ترک prefetch‌شده).
+    /// Immediately jump to the next mpv playlist entry (skip to prefetched track).
     pub fn playlist_next(&self) {
         self.send(json!(["playlist-next", "force"]));
     }
@@ -256,7 +397,7 @@ impl MpvBackend {
         self.send(json!(["playlist-remove", idx]));
     }
 
-    /// (playlist-pos, playlist-count) فعلی mpv بدون مصرف رویدادها.
+    /// Current (playlist-pos, playlist-count) without consuming events.
     pub fn playlist_counts(&self) -> (i64, usize) {
         if let Ok(st) = self.state.lock() {
             (st.playlist_pos, st.playlist_count)
@@ -265,14 +406,14 @@ impl MpvBackend {
         }
     }
 
-    /// حذف تمام ورودی‌های بعد از `current_pos` (از انتها به ابتدا).
+    /// Remove all entries after `current_pos` (from the end backwards).
     pub fn clear_trailing_playlist(&self, current_pos: usize, count: usize) {
         for idx in (current_pos + 1..count).rev() {
             self.remove_playlist_index(idx);
         }
     }
 
-    /// تنظیم زنده‌ی زنجیره‌ی فیلتر صوتی lavfi روی mpv (یا حذف آن در حالت OFF)
+    /// Set/clear live lavfi audio filter chain on mpv.
     pub fn set_lavfi_af(&self, graph: Option<&str>) {
         match graph {
             Some(g) => {
@@ -310,8 +451,10 @@ impl MpvBackend {
 
 impl Drop for MpvBackend {
     fn drop(&mut self) {
-        self.stop_flag.store(true, Ordering::Relaxed);
         self.send(json!(["quit"]));
+        #[cfg(windows)]
+        thread::sleep(Duration::from_millis(60));
+        self.stop_flag.store(true, Ordering::Relaxed);
         let deadline = Instant::now() + Duration::from_millis(900);
         while Instant::now() < deadline {
             if let Ok(Some(_)) = self.child.try_wait() {
