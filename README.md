@@ -50,5 +50,3 @@ vinyl sc "query" --print
 | `v` / `t` | Toggle visualizer / Cycle theme |
 | `r` / `s` | Cycle repeat mode / Toggle shuffle |
 | `q` | Quit |
-
-```
