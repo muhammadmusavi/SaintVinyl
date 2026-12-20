@@ -30,6 +30,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use vinyl_core::audio::AudioAnalyzer;
+use vinyl_core::catalog::{CatalogKind, CatalogTabState, Provider};
 use vinyl_core::cover::{CoverLookup, CoverManager};
 use vinyl_core::dsp::{self, AcousticProfile, AudioFxPreset};
 use vinyl_core::model::{
@@ -38,8 +39,13 @@ use vinyl_core::model::{
 };
 use vinyl_core::mpv::{MpvBackend, MpvSnapshot};
 use vinyl_core::soundcloud::{
-    download_cli, is_soundcloud_url, search_sync, spawn_download, spawn_resolve_playlist,
-    spawn_resolve_stream_url, spawn_search, ScTrack,
+    download_cli, is_soundcloud_url, search_sync, spawn_download, spawn_download_as,
+    spawn_resolve_track_stream_url, spawn_sc_page_stream, spawn_sc_playlist_stream,
+    spawn_sc_search_stream, spawn_sc_user_stream,
+};
+use vinyl_core::spotify::{
+    is_spotify_url, spawn_sp_artist_stream, spawn_sp_collection_stream, spawn_sp_page_stream,
+    spawn_sp_search_stream,
 };
 use vinyl_core::visual::{
     pick_theme_for_key, AudioVisualState, Theme, BORDER_DIM, H, ROW_SEL_BG, TEXT_DIM, TEXT_MAIN,
@@ -51,6 +57,7 @@ enum Tab {
     Queue,
     Files,
     SoundCloud,
+    Spotify,
 }
 
 fn is_combining(ch: char) -> bool {
@@ -425,17 +432,12 @@ struct App {
     browse_cursor: usize,
     browse_scroll: usize,
 
-    sc_query: String,
+    sc_tab: CatalogTabState,
+    sp_tab: CatalogTabState,
     sc_typing: bool,
-    sc_results: Vec<ScTrack>,
-    sc_cursor: usize,
-    sc_scroll: usize,
-    sc_loading: bool,
-    sc_error: Option<String>,
+    sp_typing: bool,
     sc_auto_play: bool,
     sc_load_all_to_queue: bool,
-    sc_rx: Option<Receiver<Result<Vec<ScTrack>, String>>>,
-    sc_pl_rx: Option<(Receiver<Result<Vec<ScTrack>, String>>, bool, String)>,
 
     prefetch: PrefetchState,
     prefetch_fallback: Option<(u64, String, Instant)>,
@@ -519,17 +521,12 @@ impl App {
             browse_cursor: 0,
             browse_scroll: 0,
 
-            sc_query: String::new(),
+            sc_tab: CatalogTabState::new(),
+            sp_tab: CatalogTabState::new(),
             sc_typing: false,
-            sc_results: Vec::new(),
-            sc_cursor: 0,
-            sc_scroll: 0,
-            sc_loading: false,
-            sc_error: None,
+            sp_typing: false,
             sc_auto_play: cfg.sc_auto_play,
             sc_load_all_to_queue: false,
-            sc_rx: None,
-            sc_pl_rx: None,
 
             prefetch: PrefetchState::Idle,
             prefetch_fallback: None,
@@ -615,14 +612,20 @@ impl App {
         } else if let Some(url) = first_sc_url {
             app.tab = Tab::SoundCloud;
             app.narrow_panel = true;
-            app.sc_query = url.clone();
+            app.sc_tab.query = url.clone();
             app.sc_load_all_to_queue = true;
             app.trigger_sc_search(url);
         } else if let Some(q) = cfg.sc_query {
-            app.tab = Tab::SoundCloud;
+            app.sc_tab.query = q.clone();
+            app.sp_tab.query = q.clone();
             app.narrow_panel = true;
-            app.sc_query = q.clone();
-            app.trigger_sc_search(q);
+            if is_spotify_url(&q) {
+                app.tab = Tab::Spotify;
+                app.trigger_sp_search(q);
+            } else {
+                app.tab = Tab::SoundCloud;
+                app.trigger_sc_search(q);
+            }
         } else {
             app.set_toast("[y] yazi  [/] Search/URL  [w] Download  [2] Files", 5.0);
         }
@@ -639,31 +642,46 @@ impl App {
     }
 
     fn active_next_ctx(&self) -> NextCtx {
-        if self.tab == Tab::SoundCloud && !self.sc_results.is_empty() {
+        if self.tab == Tab::SoundCloud && !self.sc_tab.items.is_empty() {
             NextCtx::Sc
+        } else if self.tab == Tab::Spotify && !self.sp_tab.items.is_empty() {
+            NextCtx::Spotify
         } else {
             NextCtx::Queue
         }
     }
 
-    fn next_target_url(&self, ctx: NextCtx, idx: usize) -> Option<String> {
+    fn catalog_state(&self, ctx: NextCtx) -> Option<&CatalogTabState> {
+        match ctx {
+            NextCtx::Sc => Some(&self.sc_tab),
+            NextCtx::Spotify => Some(&self.sp_tab),
+            NextCtx::Queue => None,
+        }
+    }
+
+    fn next_target(&self, ctx: NextCtx, idx: usize) -> Option<(String, TrackSource)> {
         match ctx {
             NextCtx::Queue => {
                 let tr = self.queue.get(idx)?;
-                match &tr.source {
-                    TrackSource::Url(url) if is_soundcloud_url(url) => Some(url.clone()),
-                    _ => None,
+                if !tr.is_streamable_remote() {
+                    return None;
                 }
+                Some((tr.target(), tr.source.clone()))
             }
-            NextCtx::Sc => {
-                let sc = self.sc_results.get(idx)?;
-                if sc.is_playlist || !is_soundcloud_url(&sc.url) {
-                    None
-                } else {
-                    Some(sc.url.clone())
+            NextCtx::Sc | NextCtx::Spotify => {
+                let state = self.catalog_state(ctx)?;
+                let item = state.items.get(idx)?;
+                if !item.is_track() {
+                    return None;
                 }
+                let tr = Track::from_catalog(item.clone());
+                Some((tr.target(), tr.source.clone()))
             }
         }
+    }
+
+    fn next_target_url(&self, ctx: NextCtx, idx: usize) -> Option<String> {
+        self.next_target(ctx, idx).map(|(target, _)| target)
     }
 
     fn prefetch_context_valid(
@@ -744,28 +762,33 @@ impl App {
             return None;
         }
         match self.active_next_ctx() {
-            NextCtx::Sc => {
-                let len = self.sc_results.len();
-                let playable = self.playable_sc_indices();
+            NextCtx::Sc | NextCtx::Spotify => {
+                let ctx = self.active_next_ctx();
+                let state = match ctx {
+                    NextCtx::Sc => &self.sc_tab,
+                    NextCtx::Spotify => &self.sp_tab,
+                    NextCtx::Queue => return None,
+                };
+                let len = state.items.len();
+                let playable = state.playable_indices();
                 if playable.is_empty() {
                     return None;
                 }
-                let cur = self.current_sc_index().unwrap_or(self.sc_cursor);
+                let cur = self.current_catalog_index(ctx).unwrap_or(state.cursor);
                 if self.shuffle && playable.len() > 1 {
                     let mut nxt = playable[self.rand_idx(playable.len())];
                     if nxt == cur {
                         let pos = playable.iter().position(|&i| i == nxt).unwrap_or(0);
                         nxt = playable[(pos + 1) % playable.len()];
                     }
-                    return Some((NextCtx::Sc, nxt));
+                    return Some((ctx, nxt));
                 }
-                if let Some(nxt) =
-                    (cur.saturating_add(1)..len).find(|&i| !self.sc_results[i].is_playlist)
+                if let Some(nxt) = (cur.saturating_add(1)..len).find(|&i| state.items[i].is_track())
                 {
-                    return Some((NextCtx::Sc, nxt));
+                    return Some((ctx, nxt));
                 }
                 if self.repeat == RepeatMode::All {
-                    return playable.first().map(|&i| (NextCtx::Sc, i));
+                    return playable.first().map(|&i| (ctx, i));
                 }
                 None
             }
@@ -823,15 +846,16 @@ impl App {
         let Some((ctx, next_idx)) = self.peek_next_index() else {
             return;
         };
-        let Some(orig_url) = self.next_target_url(ctx, next_idx) else {
+        let Some((orig_url, source)) = self.next_target(ctx, next_idx) else {
             return;
         };
-        let rx = spawn_resolve_stream_url(orig_url.clone(), self.cookies.clone());
+        let rx = spawn_resolve_track_stream_url(source.clone(), self.cookies.clone());
         self.prefetch = PrefetchState::Resolving {
             for_serial: self.track_serial,
             ctx,
             next_idx,
             orig_url,
+            source,
             rx,
         };
     }
@@ -920,16 +944,25 @@ impl App {
                 }
                 (next_idx, self.queue[next_idx].title.clone())
             }
-            NextCtx::Sc => {
-                let Some(sc) = self.sc_results.get(next_idx).cloned() else {
+            NextCtx::Sc | NextCtx::Spotify => {
+                let state = match ctx {
+                    NextCtx::Sc => &self.sc_tab,
+                    NextCtx::Spotify => &self.sp_tab,
+                    NextCtx::Queue => return,
+                };
+                let Some(item) = state.items.get(next_idx).cloned() else {
                     return;
                 };
-                if sc.is_playlist {
+                if !item.is_track() {
                     return;
                 }
                 let qidx = self.queue.len();
-                self.queue.push(Track::from_sc(sc));
-                self.sc_cursor = next_idx;
+                self.queue.push(Track::from_catalog(item));
+                if ctx == NextCtx::Sc {
+                    self.sc_tab.cursor = next_idx;
+                } else {
+                    self.sp_tab.cursor = next_idx;
+                }
                 (qidx, self.queue[qidx].title.clone())
             }
         };
@@ -1100,115 +1133,258 @@ impl App {
         self.set_toast(format!("♪ {title}"), 2.6);
     }
 
-    fn current_sc_index(&self) -> Option<usize> {
+    fn current_catalog_index(&self, ctx: NextCtx) -> Option<usize> {
+        let state = self.catalog_state(ctx)?;
         let cur = self.current_track()?;
-        let TrackSource::Url(url) = &cur.source else {
-            return None;
+        let identity = cur.identity_key();
+        state.items.iter().position(|it| it.url == identity)
+    }
+
+    fn play_catalog_index(&mut self, tab: Tab, idx: usize) {
+        let state = match tab {
+            Tab::SoundCloud => &self.sc_tab,
+            Tab::Spotify => &self.sp_tab,
+            _ => return,
         };
-        self.sc_results.iter().position(|sc| &sc.url == url)
-    }
-
-    fn play_sc_index(&mut self, idx: usize) {
-        if self.sc_results.is_empty() {
+        if state.items.is_empty() {
             return;
         }
-        let i = idx % self.sc_results.len();
-        let chosen = self.sc_results[i].clone();
-        if chosen.is_playlist {
-            self.request_playlist_load(chosen, true);
-            return;
+        let i = idx % state.items.len();
+        let chosen = state.items[i].clone();
+        if chosen.is_track() {
+            self.cancel_prefetch();
+            let qidx = self.queue.len();
+            self.queue.push(Track::from_catalog(chosen));
+            self.consecutive_errors = 0;
+            if tab == Tab::SoundCloud {
+                self.sc_tab.cursor = i;
+            } else {
+                self.sp_tab.cursor = i;
+            }
+            self.play_index(qidx);
+            self.narrow_panel = false;
+        } else {
+            self.open_catalog_item(tab, i);
         }
-        self.cancel_prefetch();
-        let qidx = self.queue.len();
-        self.queue.push(Track::from_sc(chosen));
-        self.consecutive_errors = 0;
-        self.sc_cursor = i;
-        self.play_index(qidx);
     }
 
-    fn playable_sc_indices(&self) -> Vec<usize> {
-        self.sc_results
+    fn open_catalog_item(&mut self, tab: Tab, idx: usize) {
+        let item = match tab {
+            Tab::SoundCloud => self.sc_tab.items.get(idx).cloned(),
+            Tab::Spotify => self.sp_tab.items.get(idx).cloned(),
+            _ => None,
+        };
+        let Some(item) = item else {
+            return;
+        };
+        if item.is_track() {
+            self.play_catalog_index(tab, idx);
+            return;
+        }
+        let (breadcrumb, rx) = match (tab, item.provider, item.kind) {
+            (Tab::SoundCloud, Provider::SoundCloud, CatalogKind::Artist) => (
+                format!("Account: {}", item.title),
+                spawn_sc_user_stream(item.id.clone(), None),
+            ),
+            (Tab::SoundCloud, Provider::SoundCloud, _) => (
+                format!("Playlist: {}", item.title),
+                spawn_sc_playlist_stream(item.url.clone(), None),
+            ),
+            (Tab::Spotify, Provider::Spotify, CatalogKind::Artist) => (
+                format!("Artist: {}", item.title),
+                spawn_sp_artist_stream(item.id.clone(), None),
+            ),
+            (Tab::Spotify, Provider::Spotify, CatalogKind::Album) => (
+                format!("Album: {}", item.title),
+                spawn_sp_collection_stream(CatalogKind::Album, item.id.clone(), None),
+            ),
+            (Tab::Spotify, Provider::Spotify, _) => (
+                format!("Playlist: {}", item.title),
+                spawn_sp_collection_stream(CatalogKind::Playlist, item.id.clone(), None),
+            ),
+            _ => return,
+        };
+        let state = if tab == Tab::SoundCloud {
+            &mut self.sc_tab
+        } else {
+            &mut self.sp_tab
+        };
+        state.push_history();
+        state.begin_view(breadcrumb, rx);
+    }
+
+    fn catalog_back(&mut self, tab: Tab) {
+        let state = if tab == Tab::SoundCloud {
+            &mut self.sc_tab
+        } else {
+            &mut self.sp_tab
+        };
+        if state.pop_history() {
+            self.set_toast("← Back", 1.2);
+        } else {
+            self.set_toast("No previous catalog view", 1.6);
+        }
+    }
+
+    fn load_more_catalog(&mut self, tab: Tab) {
+        let state = if tab == Tab::SoundCloud {
+            &mut self.sc_tab
+        } else {
+            &mut self.sp_tab
+        };
+        if state.loading || state.loading_more {
+            return;
+        }
+        let Some(cursor) = state.next_cursor.take() else {
+            return;
+        };
+        let rx = match tab {
+            Tab::SoundCloud => spawn_sc_page_stream(cursor),
+            Tab::Spotify => spawn_sp_page_stream(cursor),
+            _ => return,
+        };
+        state.begin_more(rx);
+    }
+
+    fn maybe_load_more_catalog(&mut self, tab: Tab) {
+        let should = match tab {
+            Tab::SoundCloud => self.sc_tab.should_load_more(4),
+            Tab::Spotify => self.sp_tab.should_load_more(4),
+            _ => false,
+        };
+        if should {
+            self.load_more_catalog(tab);
+        }
+    }
+
+    fn catalog_tracks(&self, tab: Tab) -> Vec<Track> {
+        let state = if tab == Tab::SoundCloud {
+            &self.sc_tab
+        } else {
+            &self.sp_tab
+        };
+        state
+            .items
             .iter()
-            .enumerate()
-            .filter(|(_, s)| !s.is_playlist)
-            .map(|(i, _)| i)
+            .filter(|it| it.is_track())
+            .cloned()
+            .map(Track::from_catalog)
             .collect()
     }
 
-    fn request_playlist_load(&mut self, sc: ScTrack, play_now: bool) {
-        if self.sc_pl_rx.is_some() {
-            self.set_toast("A playlist is already loading...", 2.2);
+    fn catalog_add_all(&mut self, tab: Tab, play_now: bool) {
+        let tracks = self.catalog_tracks(tab);
+        if tracks.is_empty() {
+            self.set_toast("No tracks loaded in this view", 2.2);
             return;
         }
-        let title = sc.title.clone();
-        let preview = sc.artist.clone();
-        let rx = spawn_resolve_playlist(sc.url.clone(), self.cookies.clone());
-        self.sc_pl_rx = Some((rx, play_now, title.clone()));
+        let start = self.queue.len();
+        let n = tracks.len();
+        self.cancel_prefetch();
+        self.queue.extend(tracks);
         if play_now {
-            self.set_toast(format!("Loading playlist: {title}..."), 4.0);
+            self.consecutive_errors = 0;
+            self.play_index(start);
+            self.set_toast(format!("▶ Playing {n} track(s)"), 2.4);
         } else {
-            self.set_toast(
-                format!("Loading playlist to queue: {preview} — {title}..."),
-                4.0,
-            );
+            self.set_toast(format!("+ Queued {n} track(s)"), 2.2);
         }
     }
 
-    fn poll_sc_playlists(&mut self) {
-        let Some((rx, play_now, title)) = self.sc_pl_rx.take() else {
+    fn poll_catalog_tabs(&mut self) {
+        let sc = self.sc_tab.poll(32);
+        if let Some(err) = sc.error {
+            self.sc_auto_play = false;
+            self.sc_load_all_to_queue = false;
+            self.set_toast(format!("✗ SoundCloud: {err}"), 4.0);
+        }
+        if self.sc_auto_play {
+            if let Some(idx) = sc.first_track {
+                self.sc_auto_play = false;
+                self.play_catalog_index(Tab::SoundCloud, idx);
+                self.narrow_panel = false;
+            }
+        }
+        if sc.page_done {
+            if self.sc_load_all_to_queue {
+                self.sc_load_all_to_queue = false;
+                self.sc_auto_play = false;
+                self.catalog_add_all(Tab::SoundCloud, true);
+                self.tab = Tab::Queue;
+                self.narrow_panel = false;
+            } else if self.sc_tab.items.is_empty() && self.sc_tab.error.is_none() {
+                self.sc_tab.error = Some("No tracks found".to_string());
+            }
+        }
+
+        let sp = self.sp_tab.poll(32);
+        if let Some(err) = sp.error {
+            self.set_toast(format!("✗ Spotify: {err}"), 4.0);
+        }
+        if sp.page_done && self.sp_tab.items.is_empty() && self.sp_tab.error.is_none() {
+            self.sp_tab.error = Some("No results found".to_string());
+        }
+    }
+
+    fn trigger_sc_search(&mut self, query: String) {
+        let q = query.trim().to_string();
+        if q.is_empty() {
             return;
-        };
-        match rx.try_recv() {
-            Ok(Ok(items)) => {
-                let tracks: Vec<Track> = items
-                    .into_iter()
-                    .filter(|s| !s.is_playlist)
-                    .map(Track::from_sc)
-                    .collect();
-                if tracks.is_empty() {
-                    self.set_toast(format!("✗ Playlist is empty: {title}"), 3.4);
-                    return;
-                }
-                let n = tracks.len();
-                if play_now {
-                    self.cancel_prefetch();
-                    self.queue = tracks;
-                    self.queue_cursor = 0;
-                    self.queue_scroll = 0;
-                    self.current_idx = None;
-                    self.consecutive_errors = 0;
-                    self.tab = Tab::Queue;
-                    self.narrow_panel = false;
-                    self.play_index(0);
-                    self.set_toast(format!("▶ {title} ({n} tracks)"), 3.6);
-                } else {
-                    self.cancel_prefetch();
-                    let was_empty = self.queue.is_empty();
-                    let start = self.queue.len();
-                    self.queue.extend(tracks);
-                    if was_empty {
-                        self.consecutive_errors = 0;
-                        self.play_index(start);
-                    }
-                    self.set_toast(format!("+ Added {n} track(s) from {title}"), 3.4);
-                }
-            }
-            Ok(Err(err)) => {
-                self.set_toast(format!("✗ Playlist: {err}"), 4.2);
-            }
-            Err(TryRecvError::Empty) => {
-                self.sc_pl_rx = Some((rx, play_now, title));
-            }
-            Err(TryRecvError::Disconnected) => {
-                self.set_toast(format!("✗ Playlist load failed: {title}"), 3.4);
-            }
+        }
+        self.cancel_prefetch();
+        let rx = spawn_sc_search_stream(q.clone(), self.sc_limit, None, self.cookies.clone());
+        self.sc_tab.begin_search(q.clone(), rx);
+        if is_soundcloud_url(&q) {
+            self.sc_tab.breadcrumb = format!("SoundCloud: {q}");
+            self.set_toast("Loading SoundCloud link/playlist...", 3.5);
+        } else {
+            self.set_toast(format!("Searching SoundCloud: {q}"), 3.0);
+        }
+    }
+
+    fn trigger_sp_search(&mut self, query: String) {
+        let q = query.trim().to_string();
+        if q.is_empty() {
+            return;
+        }
+        self.cancel_prefetch();
+        let rx = spawn_sp_search_stream(q.clone(), None);
+        self.sp_tab.begin_search(q.clone(), rx);
+        if is_spotify_url(&q) {
+            self.sp_tab.breadcrumb = format!("Spotify: {q}");
+            self.set_toast("Loading Spotify link...", 3.2);
+        } else {
+            self.set_toast(format!("Searching Spotify: {q}"), 3.0);
+        }
+    }
+
+    fn active_catalog_tab(&self) -> Option<Tab> {
+        match self.tab {
+            Tab::SoundCloud if !self.sc_tab.items.is_empty() => Some(Tab::SoundCloud),
+            Tab::Spotify if !self.sp_tab.items.is_empty() => Some(Tab::Spotify),
+            _ => None,
+        }
+    }
+
+    fn catalog_state_for_tab(&self, tab: Tab) -> Option<&CatalogTabState> {
+        match tab {
+            Tab::SoundCloud => Some(&self.sc_tab),
+            Tab::Spotify => Some(&self.sp_tab),
+            _ => None,
+        }
+    }
+
+    fn catalog_ctx_for_tab(tab: Tab) -> Option<NextCtx> {
+        match tab {
+            Tab::SoundCloud => Some(NextCtx::Sc),
+            Tab::Spotify => Some(NextCtx::Spotify),
+            _ => None,
         }
     }
 
     fn next_track(&mut self, auto: bool) {
         if !auto {
             if let Some((ctx, next_idx, orig_url)) = self.take_ready_prefetch() {
-                // ترک بعدی از قبل در mpv آماده است: پرش آنی بدون load مجدد.
                 let (pos, _) = self.mpv.playlist_counts();
                 if pos <= 0 {
                     self.mpv.playlist_next();
@@ -1218,50 +1394,51 @@ impl App {
                 return;
             }
         }
-        if self.tab == Tab::SoundCloud && !self.sc_results.is_empty() {
-            let len = self.sc_results.len();
+        if let Some(tab) = self.active_catalog_tab() {
+            let ctx = Self::catalog_ctx_for_tab(tab).unwrap_or(NextCtx::Queue);
+            let Some(state) = self.catalog_state_for_tab(tab) else {
+                return;
+            };
+            let playable = state.playable_indices();
+            if playable.is_empty() {
+                return;
+            }
+            let cur = self.current_catalog_index(ctx).unwrap_or(state.cursor);
             if auto && self.repeat == RepeatMode::One {
-                if let Some(cur) = self.current_idx {
-                    self.play_index(cur);
-                } else if let Some(idx) = self.playable_sc_indices().first().copied() {
-                    self.play_sc_index(idx);
+                if let Some(ci) = self.current_idx {
+                    self.play_index(ci);
+                } else {
+                    self.play_catalog_index(tab, playable[0]);
                 }
                 return;
             }
-            let cur = self.current_sc_index();
-            if self.shuffle && len > 1 {
-                let base = cur.unwrap_or(self.sc_cursor);
-                let playable = self.playable_sc_indices();
-                if playable.len() > 1 {
-                    let mut nxt = self.rand_idx(playable.len());
-                    if playable[nxt] == base {
-                        nxt = (nxt + 1) % playable.len();
-                    }
-                    self.play_sc_index(playable[nxt]);
-                    return;
-                } else if let Some(&only) = playable.first() {
-                    self.play_sc_index(only);
-                    return;
+            if self.shuffle && playable.len() > 1 {
+                let mut nxt = playable[self.rand_idx(playable.len())];
+                if nxt == cur {
+                    let pos = playable.iter().position(|&i| i == nxt).unwrap_or(0);
+                    nxt = playable[(pos + 1) % playable.len()];
                 }
+                self.play_catalog_index(tab, nxt);
+                return;
             }
-            let base = cur.unwrap_or(self.sc_cursor);
-            let nxt = (base + 1..len).find(|&i| !self.sc_results[i].is_playlist);
+            let len = state.items.len();
+            let nxt = (cur.saturating_add(1)..len).find(|&i| state.items[i].is_track());
             if let Some(i) = nxt {
-                self.play_sc_index(i);
-            } else if let Some(&first) = self.playable_sc_indices().first() {
+                self.play_catalog_index(tab, i);
+            } else if let Some(&first) = playable.first() {
                 if auto && self.repeat != RepeatMode::All {
                     self.cancel_prefetch();
                     self.prefetch_fallback = None;
                     self.mpv.stop();
-                    self.set_toast("■ SoundCloud list finished", 2.8);
+                    let tag = match tab {
+                        Tab::SoundCloud => "SoundCloud",
+                        Tab::Spotify => "Spotify",
+                        _ => "Catalog",
+                    };
+                    self.set_toast(format!("■ {tag} list finished"), 2.8);
                 } else {
-                    self.play_sc_index(first);
+                    self.play_catalog_index(tab, first);
                 }
-            } else {
-                self.cancel_prefetch();
-                self.prefetch_fallback = None;
-                self.mpv.stop();
-                self.set_toast("■ SoundCloud list finished", 2.8);
             }
             return;
         }
@@ -1297,19 +1474,27 @@ impl App {
     }
 
     fn prev_track(&mut self, snap: &MpvSnapshot) {
-        if self.tab == Tab::SoundCloud && !self.sc_results.is_empty() {
+        if let Some(tab) = self.active_catalog_tab() {
             if snap.time > 3.5 && !snap.idle {
                 self.mpv.seek(-snap.time);
                 return;
             }
-            let len = self.sc_results.len();
-            let cur = self.current_sc_index().unwrap_or(self.sc_cursor);
-            let prev = (1..=len)
-                .map(|step| (cur + len - step) % len)
-                .find(|&i| !self.sc_results[i].is_playlist);
-            if let Some(i) = prev {
-                self.play_sc_index(i);
+            let ctx = Self::catalog_ctx_for_tab(tab).unwrap_or(NextCtx::Queue);
+            let Some(state) = self.catalog_state_for_tab(tab) else {
+                return;
+            };
+            let playable = state.playable_indices();
+            if playable.is_empty() {
+                return;
             }
+            let cur = self.current_catalog_index(ctx).unwrap_or(state.cursor);
+            let prev = playable
+                .iter()
+                .rev()
+                .copied()
+                .find(|&i| i < cur)
+                .unwrap_or(*playable.last().unwrap_or(&0));
+            self.play_catalog_index(tab, prev);
             return;
         }
         if self.queue.is_empty() {
@@ -1328,50 +1513,122 @@ impl App {
         self.play_index(prev);
     }
 
-    fn trigger_sc_search(&mut self, query: String) {
-        let q = query.trim().to_string();
-        if q.is_empty() {
-            return;
-        }
-        self.cancel_prefetch();
-        let (tx, rx) = mpsc::channel();
-        self.sc_rx = Some(rx);
-        self.sc_pl_rx = None;
-        self.sc_loading = true;
-        self.sc_error = None;
-        self.sc_cursor = 0;
-        self.sc_scroll = 0;
-        if is_soundcloud_url(&q) {
-            self.set_toast("Loading SoundCloud link/playlist...", 3.5);
-        } else {
-            self.set_toast(format!("Searching SoundCloud: {q}"), 3.0);
-        }
-        spawn_search(q, self.sc_limit, self.cookies.clone(), tx);
-    }
-
     fn trigger_download_selected(&mut self) {
         if self.dl_active {
             self.set_toast("A download is already running...", 2.0);
             return;
         }
-        let target: Option<(String, String, bool, Option<usize>)> = match self.tab {
-            Tab::SoundCloud if !self.sc_results.is_empty() => {
-                let sc = &self.sc_results[self.sc_cursor];
-                Some((
-                    sc.url.clone(),
-                    sc.title.clone(),
-                    sc.is_playlist,
-                    sc.track_count,
-                ))
+
+        // Spotify catalog tab: fetch match audio directly via yt-dlp ytsearch1.
+        if self.tab == Tab::Spotify {
+            let Some(item) = self.sp_tab.items.get(self.sp_tab.cursor).cloned() else {
+                self.set_toast("Select a Spotify track to download", 2.6);
+                return;
+            };
+            if !item.is_track() {
+                self.set_toast("Select a Spotify track to download", 2.6);
+                return;
+            }
+            let artist = item.subtitle.trim();
+            let label = if artist.is_empty() {
+                item.title.trim().to_string()
+            } else {
+                format!("{artist} - {}", item.title.trim())
+            };
+            let query = item
+                .match_query
+                .clone()
+                .unwrap_or_else(|| format!("{artist} - {} audio", item.title.trim()));
+            let url = format!("ytsearch1:{}", query.trim());
+            let (tx, rx) = mpsc::channel();
+            self.dl_rx = Some(rx);
+            self.dl_active = true;
+            self.set_toast(format!("↓ Downloading: {label} → ~/Music"), 4.0);
+            spawn_download_as(
+                url,
+                label.clone(),
+                label,
+                music_home_dir(),
+                self.cookies.clone(),
+                tx,
+            );
+            return;
+        }
+
+        enum DlTarget {
+            Direct {
+                url: String,
+                label: String,
+                allow_playlist: bool,
+                track_count: Option<usize>,
+            },
+            Matched {
+                query: String,
+                label: String,
+            },
+        }
+
+        let target: Option<DlTarget> = match self.tab {
+            Tab::SoundCloud if !self.sc_tab.items.is_empty() => {
+                let item = &self.sc_tab.items[self.sc_tab.cursor];
+                if item.is_track() {
+                    Some(DlTarget::Direct {
+                        url: item.url.clone(),
+                        label: item.title.clone(),
+                        allow_playlist: false,
+                        track_count: None,
+                    })
+                } else if item.is_collection() {
+                    Some(DlTarget::Direct {
+                        url: item.url.clone(),
+                        label: item.title.clone(),
+                        allow_playlist: true,
+                        track_count: item.item_count,
+                    })
+                } else {
+                    None
+                }
             }
             Tab::Queue if !self.queue.is_empty() => {
                 let tr = &self.queue[self.queue_cursor];
                 match &tr.source {
-                    TrackSource::Url(u) => Some((u.clone(), tr.title.clone(), false, None)),
+                    TrackSource::Url(u) => Some(DlTarget::Direct {
+                        url: u.clone(),
+                        label: tr.title.clone(),
+                        allow_playlist: false,
+                        track_count: None,
+                    }),
+                    TrackSource::MatchedStream { query, .. } => {
+                        let label = match &tr.artist {
+                            Some(a) if !a.trim().is_empty() => {
+                                format!("{} - {}", a.trim(), tr.title.trim())
+                            }
+                            _ => tr.title.clone(),
+                        };
+                        Some(DlTarget::Matched {
+                            query: query.clone(),
+                            label,
+                        })
+                    }
                     TrackSource::Local(_) => {
                         self.current_track().and_then(|cur| match &cur.source {
-                            TrackSource::Url(u) => {
-                                Some((u.clone(), cur.title.clone(), false, None))
+                            TrackSource::Url(u) => Some(DlTarget::Direct {
+                                url: u.clone(),
+                                label: cur.title.clone(),
+                                allow_playlist: false,
+                                track_count: None,
+                            }),
+                            TrackSource::MatchedStream { query, .. } => {
+                                let label = match &cur.artist {
+                                    Some(a) if !a.trim().is_empty() => {
+                                        format!("{} - {}", a.trim(), cur.title.trim())
+                                    }
+                                    _ => cur.title.clone(),
+                                };
+                                Some(DlTarget::Matched {
+                                    query: query.clone(),
+                                    label,
+                                })
                             }
                             TrackSource::Local(_) => None,
                         })
@@ -1379,35 +1636,73 @@ impl App {
                 }
             }
             _ => self.current_track().and_then(|cur| match &cur.source {
-                TrackSource::Url(u) => Some((u.clone(), cur.title.clone(), false, None)),
+                TrackSource::Url(u) => Some(DlTarget::Direct {
+                    url: u.clone(),
+                    label: cur.title.clone(),
+                    allow_playlist: false,
+                    track_count: None,
+                }),
+                TrackSource::MatchedStream { query, .. } => {
+                    let label = match &cur.artist {
+                        Some(a) if !a.trim().is_empty() => {
+                            format!("{} - {}", a.trim(), cur.title.trim())
+                        }
+                        _ => cur.title.clone(),
+                    };
+                    Some(DlTarget::Matched {
+                        query: query.clone(),
+                        label,
+                    })
+                }
                 TrackSource::Local(_) => None,
             }),
         };
 
-        let Some((url, label, allow_playlist, track_count)) = target else {
-            self.set_toast("Select or play a SoundCloud track to download", 2.6);
+        let Some(target) = target else {
+            self.set_toast("Select or play a remote track to download", 2.6);
             return;
         };
 
         let (tx, rx) = mpsc::channel();
         self.dl_rx = Some(rx);
         self.dl_active = true;
-        if allow_playlist {
-            let extra = track_count
-                .map(|n| format!(" ({n} tracks)"))
-                .unwrap_or_default();
-            self.set_toast(format!("↓ Saving playlist: {label}{extra} → ~/Music"), 4.2);
-        } else {
-            self.set_toast(format!("↓ Downloading: {label} → ~/Music"), 4.0);
+        match target {
+            DlTarget::Direct {
+                url,
+                label,
+                allow_playlist,
+                track_count,
+            } => {
+                if allow_playlist {
+                    let extra = track_count
+                        .map(|n| format!(" ({n} tracks)"))
+                        .unwrap_or_default();
+                    self.set_toast(format!("↓ Saving playlist: {label}{extra} → ~/Music"), 4.2);
+                } else {
+                    self.set_toast(format!("↓ Downloading: {label} → ~/Music"), 4.0);
+                }
+                spawn_download(
+                    url,
+                    label,
+                    music_home_dir(),
+                    self.cookies.clone(),
+                    allow_playlist,
+                    tx,
+                );
+            }
+            DlTarget::Matched { query, label } => {
+                self.set_toast(format!("↓ Downloading: {label} → ~/Music"), 4.0);
+                let url = format!("ytsearch1:{}", query.trim());
+                spawn_download_as(
+                    url,
+                    label.clone(),
+                    label,
+                    music_home_dir(),
+                    self.cookies.clone(),
+                    tx,
+                );
+            }
         }
-        spawn_download(
-            url,
-            label,
-            music_home_dir(),
-            self.cookies.clone(),
-            allow_playlist,
-            tx,
-        );
     }
 
     fn poll_downloads(&mut self) {
@@ -1429,88 +1724,6 @@ impl App {
             }
             Err(TryRecvError::Disconnected) => {
                 self.dl_active = false;
-            }
-        }
-    }
-
-    fn poll_sc_results(&mut self) {
-        let Some(rx) = self.sc_rx.take() else {
-            return;
-        };
-        match rx.try_recv() {
-            Ok(Ok(items)) => {
-                self.cancel_prefetch();
-                self.sc_loading = false;
-                let count = items.len();
-                self.sc_results = items;
-                self.sc_cursor = 0;
-                self.sc_scroll = 0;
-                if count == 0 {
-                    self.sc_error = Some("No tracks found".to_string());
-                    self.sc_load_all_to_queue = false;
-                    self.sc_auto_play = false;
-                } else if self.sc_load_all_to_queue {
-                    self.sc_load_all_to_queue = false;
-                    self.sc_auto_play = false;
-                    let tracks: Vec<Track> = self
-                        .sc_results
-                        .iter()
-                        .filter(|s| !s.is_playlist)
-                        .cloned()
-                        .map(Track::from_sc)
-                        .collect();
-                    if tracks.is_empty() {
-                        self.set_toast("No single tracks in SoundCloud results", 3.0);
-                    } else {
-                        self.cancel_prefetch();
-                        let n = tracks.len();
-                        let start = self.queue.len();
-                        self.queue.extend(tracks);
-                        self.consecutive_errors = 0;
-                        self.play_index(start);
-                        self.tab = Tab::Queue;
-                        self.narrow_panel = false;
-                        self.set_toast(format!("+ Loaded {n} SoundCloud track(s)"), 3.0);
-                    }
-                } else if self.sc_auto_play {
-                    self.sc_auto_play = false;
-                    if let Some(sc) = self.sc_results.iter().find(|s| !s.is_playlist).cloned() {
-                        let first = Track::from_sc(sc);
-                        let idx = self.queue.len();
-                        self.cancel_prefetch();
-                        self.queue.push(first);
-                        self.consecutive_errors = 0;
-                        self.play_index(idx);
-                        self.narrow_panel = false;
-                    } else if let Some(pl) = self.sc_results.first().cloned() {
-                        self.request_playlist_load(pl, true);
-                    }
-                } else {
-                    let pls = self.sc_results.iter().filter(|s| s.is_playlist).count();
-                    if pls > 0 {
-                        self.set_toast(
-                            format!(
-                                "Loaded {count} item(s) ({pls} playlist) — Enter:Play/Load  A:All  a:Add  w:Save"
-                            ),
-                            3.2,
-                        );
-                    } else {
-                        self.set_toast(format!("Loaded {count} track(s) — Enter:Play  A:All"), 2.8);
-                    }
-                }
-            }
-            Ok(Err(err)) => {
-                self.sc_loading = false;
-                self.sc_auto_play = false;
-                self.sc_load_all_to_queue = false;
-                self.sc_error = Some(err.clone());
-                self.set_toast(err, 3.8);
-            }
-            Err(TryRecvError::Empty) => {
-                self.sc_rx = Some(rx);
-            }
-            Err(TryRecvError::Disconnected) => {
-                self.sc_loading = false;
             }
         }
     }
@@ -1582,7 +1795,7 @@ impl App {
     }
 
     fn handle_paste(&mut self, text: String) {
-        if self.sc_typing {
+        if self.sc_typing || self.sp_typing {
             let cleaned: String = text
                 .chars()
                 .map(|c| {
@@ -1596,7 +1809,11 @@ impl App {
                 })
                 .filter(|c| *c != '\0')
                 .collect();
-            self.sc_query.push_str(cleaned.trim());
+            if self.sc_typing {
+                self.sc_tab.query.push_str(cleaned.trim());
+            } else {
+                self.sp_tab.query.push_str(cleaned.trim());
+            }
             return;
         }
         self.handle_dropped_text(&text);
@@ -1611,6 +1828,7 @@ impl App {
         }
 
         let mut sc_url: Option<String> = None;
+        let mut sp_url: Option<String> = None;
         let mut single_audio_path: Option<PathBuf> = None;
         let mut collected: Vec<PathBuf> = Vec::new();
         let mut rejected: Vec<String> = Vec::new();
@@ -1619,6 +1837,12 @@ impl App {
             if is_soundcloud_url(entry) {
                 if sc_url.is_none() {
                     sc_url = Some(entry.clone());
+                }
+                continue;
+            }
+            if is_spotify_url(entry) {
+                if sp_url.is_none() {
+                    sp_url = Some(entry.clone());
                 }
                 continue;
             }
@@ -1703,9 +1927,17 @@ impl App {
         if let Some(url) = sc_url {
             self.tab = Tab::SoundCloud;
             self.narrow_panel = true;
-            self.sc_query = url.clone();
+            self.sc_tab.query = url.clone();
             self.sc_load_all_to_queue = true;
             self.trigger_sc_search(url);
+            return;
+        }
+
+        if let Some(url) = sp_url {
+            self.tab = Tab::Spotify;
+            self.narrow_panel = true;
+            self.sp_tab.query = url.clone();
+            self.trigger_sp_search(url);
             return;
         }
 
@@ -1739,14 +1971,32 @@ impl App {
                 KeyCode::Esc => self.sc_typing = false,
                 KeyCode::Enter => {
                     self.sc_typing = false;
-                    let q = self.sc_query.clone();
+                    let q = self.sc_tab.query.clone();
                     self.trigger_sc_search(q);
                 }
                 KeyCode::Backspace => {
-                    self.sc_query.pop();
+                    self.sc_tab.query.pop();
                 }
                 KeyCode::Char(c) => {
-                    self.sc_query.push(c);
+                    self.sc_tab.query.push(c);
+                }
+                _ => {}
+            }
+            return;
+        }
+        if self.sp_typing {
+            match ev.code {
+                KeyCode::Esc => self.sp_typing = false,
+                KeyCode::Enter => {
+                    self.sp_typing = false;
+                    let q = self.sp_tab.query.clone();
+                    self.trigger_sp_search(q);
+                }
+                KeyCode::Backspace => {
+                    self.sp_tab.query.pop();
+                }
+                KeyCode::Char(c) => {
+                    self.sp_tab.query.push(c);
                 }
                 _ => {}
             }
@@ -1757,7 +2007,7 @@ impl App {
             KeyCode::Char('q') | KeyCode::Char('Q') => self.running = false,
             KeyCode::Char(' ') => {
                 if self.queue.is_empty() {
-                    self.set_toast("[y] yazi  [/] SoundCloud  [2] Files", 2.8);
+                    self.set_toast("[y] yazi  [/] Search  [3] SC  [4] SP", 2.8);
                 } else if snap.idle {
                     self.consecutive_errors = 0;
                     let idx = self.current_idx.unwrap_or(0);
@@ -1770,10 +2020,18 @@ impl App {
             KeyCode::Char('y') | KeyCode::Char('Y') => self.launch_yazi(_guard),
             KeyCode::Char('w') | KeyCode::Char('W') => self.trigger_download_selected(),
             KeyCode::Char('/') => {
-                self.tab = Tab::SoundCloud;
+                match self.tab {
+                    Tab::Spotify => {
+                        self.sp_tab.query.clear();
+                        self.sp_typing = true;
+                    }
+                    _ => {
+                        self.tab = Tab::SoundCloud;
+                        self.sc_tab.query.clear();
+                        self.sc_typing = true;
+                    }
+                }
                 self.narrow_panel = true;
-                self.sc_query.clear();
-                self.sc_typing = true;
             }
             KeyCode::Char('r') | KeyCode::Char('R') => {
                 self.cancel_prefetch();
@@ -1816,7 +2074,7 @@ impl App {
                 self.consecutive_errors = 0;
                 self.next_track(false);
             }
-            KeyCode::Char('p') | KeyCode::Char('P') | KeyCode::Char('<') | KeyCode::Char('[') => {
+            KeyCode::Char('p') | KeyCode::Char('<') | KeyCode::Char('[') => {
                 self.consecutive_errors = 0;
                 self.prev_track(snap);
             }
@@ -1842,6 +2100,10 @@ impl App {
                 self.tab = Tab::SoundCloud;
                 self.narrow_panel = true;
             }
+            KeyCode::Char('4') => {
+                self.tab = Tab::Spotify;
+                self.narrow_panel = true;
+            }
             KeyCode::Tab => {
                 let (cols, rows_h, cw, ch) = get_metrics();
                 let wide = is_wide_layout(cols, rows_h, cw, ch);
@@ -1854,7 +2116,8 @@ impl App {
                         match self.tab {
                             Tab::Queue => self.tab = Tab::Files,
                             Tab::Files => self.tab = Tab::SoundCloud,
-                            Tab::SoundCloud => {
+                            Tab::SoundCloud => self.tab = Tab::Spotify,
+                            Tab::Spotify => {
                                 self.tab = Tab::Queue;
                                 self.narrow_panel = false;
                             }
@@ -1864,7 +2127,8 @@ impl App {
                     self.tab = match self.tab {
                         Tab::Queue => Tab::Files,
                         Tab::Files => Tab::SoundCloud,
-                        Tab::SoundCloud => Tab::Queue,
+                        Tab::SoundCloud => Tab::Spotify,
+                        Tab::Spotify => Tab::Queue,
                     };
                 }
             }
@@ -1876,6 +2140,7 @@ impl App {
     fn handle_tab_key(&mut self, code: KeyCode, snap: &MpvSnapshot) {
         match self.tab {
             Tab::Queue => match code {
+                KeyCode::Char('P') => self.prev_track(snap),
                 KeyCode::Down | KeyCode::Char('j') if !self.queue.is_empty() => {
                     self.queue_cursor = (self.queue_cursor + 1) % self.queue.len();
                 }
@@ -1929,6 +2194,7 @@ impl App {
             Tab::Files => {
                 let n = self.browse_entries.len();
                 match code {
+                    KeyCode::Char('P') => self.prev_track(snap),
                     KeyCode::Down | KeyCode::Char('j') if n > 0 => {
                         self.browse_cursor = (self.browse_cursor + 1) % n;
                     }
@@ -2012,72 +2278,58 @@ impl App {
                     _ => {}
                 }
             }
-            Tab::SoundCloud => {
-                let n = self.sc_results.len();
+            Tab::SoundCloud | Tab::Spotify => {
+                let tab = self.tab;
+                let n = match tab {
+                    Tab::SoundCloud => self.sc_tab.items.len(),
+                    Tab::Spotify => self.sp_tab.items.len(),
+                    _ => 0,
+                };
+                let cursor = match tab {
+                    Tab::SoundCloud => self.sc_tab.cursor,
+                    Tab::Spotify => self.sp_tab.cursor,
+                    _ => 0,
+                };
                 match code {
                     KeyCode::Down | KeyCode::Char('j') if n > 0 => {
-                        self.sc_cursor = (self.sc_cursor + 1) % n;
+                        let next = (cursor + 1) % n;
+                        if tab == Tab::SoundCloud {
+                            self.sc_tab.cursor = next;
+                        } else {
+                            self.sp_tab.cursor = next;
+                        }
+                        self.maybe_load_more_catalog(tab);
                     }
                     KeyCode::Up | KeyCode::Char('k') if n > 0 => {
-                        self.sc_cursor = if self.sc_cursor == 0 {
-                            n - 1
+                        let prev = if cursor == 0 { n - 1 } else { cursor - 1 };
+                        if tab == Tab::SoundCloud {
+                            self.sc_tab.cursor = prev;
                         } else {
-                            self.sc_cursor - 1
-                        };
+                            self.sp_tab.cursor = prev;
+                        }
                     }
                     KeyCode::Enter | KeyCode::Char('l') if n > 0 => {
-                        let idx = self.sc_cursor;
-                        let chosen = self.sc_results[idx].clone();
-                        if chosen.is_playlist {
-                            self.request_playlist_load(chosen, true);
-                        } else {
-                            self.play_sc_index(idx);
-                        }
+                        self.open_catalog_item(tab, cursor);
                         self.narrow_panel = false;
                     }
                     KeyCode::Enter => {
-                        self.sc_query.clear();
-                        self.sc_typing = true;
-                    }
-                    KeyCode::Char('A') if n > 0 => {
-                        let tracks: Vec<ScTrack> = self
-                            .sc_results
-                            .iter()
-                            .filter(|s| !s.is_playlist)
-                            .cloned()
-                            .collect();
-                        if tracks.is_empty() {
-                            self.set_toast(
-                                "No single tracks here — Enter/a on a playlist to load",
-                                2.8,
-                            );
+                        if tab == Tab::SoundCloud {
+                            self.sc_tab.query.clear();
+                            self.sc_typing = true;
                         } else {
-                            let was_empty = self.queue.is_empty();
-                            let cnt = tracks.len();
-                            self.cancel_prefetch();
-                            for sc in tracks {
-                                self.queue.push(Track::from_sc(sc));
-                            }
-                            self.set_toast(format!("+ Queued all {cnt} track(s)"), 2.4);
-                            if was_empty {
-                                self.play_index(0);
-                            }
+                            self.sp_tab.query.clear();
+                            self.sp_typing = true;
                         }
                     }
-                    KeyCode::Char('a') if n > 0 => {
-                        let chosen = self.sc_results[self.sc_cursor].clone();
-                        if chosen.is_playlist {
-                            self.request_playlist_load(chosen, false);
-                        } else {
-                            let was_empty = self.queue.is_empty();
-                            let title = chosen.title.clone();
-                            self.cancel_prefetch();
-                            self.queue.push(Track::from_sc(chosen));
-                            self.set_toast(format!("+ Queued {title}"), 2.0);
-                            if was_empty {
-                                self.play_index(0);
-                            }
-                        }
+                    KeyCode::Backspace | KeyCode::Char('h') => {
+                        self.catalog_back(tab);
+                    }
+                    KeyCode::Char('a') | KeyCode::Char('A') if n > 0 => {
+                        self.catalog_add_all(tab, false);
+                    }
+                    KeyCode::Char('P') if n > 0 => {
+                        self.catalog_add_all(tab, true);
+                        self.narrow_panel = false;
                     }
                     KeyCode::Left if !snap.idle => self.mpv.seek(-5.0),
                     KeyCode::Right if !snap.idle => self.mpv.seek(5.0),
@@ -2165,7 +2417,7 @@ impl App {
         } else if let Some(url) = first_sc_url {
             self.tab = Tab::SoundCloud;
             self.narrow_panel = true;
-            self.sc_query = url.clone();
+            self.sc_tab.query = url.clone();
             self.sc_load_all_to_queue = true;
             self.trigger_sc_search(url);
         }
@@ -2234,9 +2486,13 @@ impl App {
     }
 
     fn sync_cover_art(&mut self) {
-        let track_info = self
-            .current_track()
-            .map(|tr| (tr.target(), tr.is_url(), tr.thumbnail.clone()));
+        let track_info = self.current_track().map(|tr| {
+            (
+                tr.identity_key(),
+                tr.is_streamable_remote(),
+                tr.thumbnail.clone(),
+            )
+        });
 
         if let Some((key, is_url, hint)) = track_info {
             match self.covers.get_or_fetch(&key, is_url, hint.as_deref()) {
@@ -2265,17 +2521,28 @@ impl App {
 
     fn prefetch_upcoming_covers(&mut self) {
         match self.active_next_ctx() {
-            NextCtx::Sc => {
+            NextCtx::Sc | NextCtx::Spotify => {
+                let ctx = self.active_next_ctx();
+                let state = match ctx {
+                    NextCtx::Sc => &self.sc_tab,
+                    NextCtx::Spotify => &self.sp_tab,
+                    NextCtx::Queue => return,
+                };
                 let start = self
-                    .current_sc_index()
+                    .current_catalog_index(ctx)
                     .map(|i| i + 1)
-                    .unwrap_or(self.sc_cursor);
+                    .unwrap_or(state.cursor);
                 let mut count = 0usize;
-                for sc in self.sc_results.iter().skip(start) {
-                    if sc.is_playlist {
+                for item in state.items.iter().skip(start) {
+                    if !item.is_track() {
                         continue;
                     }
-                    self.covers.prefetch(&sc.url, true, sc.thumbnail.as_deref());
+                    let tr = Track::from_catalog(item.clone());
+                    self.covers.prefetch(
+                        &tr.identity_key(),
+                        tr.is_streamable_remote(),
+                        tr.thumbnail.as_deref(),
+                    );
                     count += 1;
                     if count >= 2 {
                         break;
@@ -2285,8 +2552,9 @@ impl App {
             NextCtx::Queue => {
                 let start = self.current_idx.map(|i| i + 1).unwrap_or(0);
                 for tr in self.queue.iter().skip(start).take(2) {
+                    let is_remote = tr.is_streamable_remote();
                     self.covers
-                        .prefetch(&tr.target(), tr.is_url(), tr.thumbnail.as_deref());
+                        .prefetch(&tr.identity_key(), is_remote, tr.thumbnail.as_deref());
                 }
             }
         }
@@ -2513,10 +2781,12 @@ impl App {
         let acc_bg = bg_rgb(theme.accent);
         let b_fg = fg(BORDER_DIM);
         let d_fg = fg(TEXT_DIM);
+        let frame_no = self.frame_no;
 
         let q_lbl = format!(" 1:Q({}) ", self.queue.len());
         let f_lbl = " 2:FILES ";
         let s_lbl = " 3:SC ";
+        let p_lbl = " 4:SP ";
         let tab_fmt = |lbl: &str, active: bool| -> String {
             if active {
                 format!("{acc_bg}{}{lbl}", fg([0, 0, 0]))
@@ -2524,45 +2794,56 @@ impl App {
                 format!("{pbg}{d_fg}{lbl}")
             }
         };
-        let used = str_width(&q_lbl) + str_width(f_lbl) + str_width(s_lbl) + 2;
+        let used = str_width(&q_lbl) + str_width(f_lbl) + str_width(s_lbl) + str_width(p_lbl) + 2;
         let fill = inner.saturating_sub(used);
 
         let mut lines = Vec::with_capacity(height);
         lines.push(format!(
-            "{pbg}{b_fg}╭{}{pbg}{b_fg}─{}{pbg}{b_fg}─{}{pbg}{b_fg}{}╮\x1b[0m",
+            "{pbg}{b_fg}╭{}{pbg}{b_fg}─{}{pbg}{b_fg}─{}{pbg}{b_fg}─{}{pbg}{b_fg}{}╮\x1b[0m",
             tab_fmt(&q_lbl, self.tab == Tab::Queue),
             tab_fmt(f_lbl, self.tab == Tab::Files),
             tab_fmt(s_lbl, self.tab == Tab::SoundCloud),
+            tab_fmt(p_lbl, self.tab == Tab::Spotify),
             "─".repeat(fill)
         ));
 
-        let sub = match self.tab {
-            Tab::Queue => " Up Next  •  Enter:Play  w:Save  d:Del".to_string(),
+        let (sub, sub_highlight) = match self.tab {
+            Tab::Queue => (" Up Next  •  Enter:Play  w:Save  d:Del".to_string(), false),
             Tab::Files => {
                 let home = env::var("HOME").unwrap_or_default();
                 let mut s = self.browse_dir.to_string_lossy().into_owned();
                 if !home.is_empty() && s.starts_with(&home) {
                     s = format!("~{}", &s[home.len()..]);
                 }
-                format!(" {s}")
+                (format!(" {s}"), false)
             }
             Tab::SoundCloud => {
-                let cur = if self.sc_typing { "▏" } else { "" };
-                if self.sc_query.is_empty() && !self.sc_typing {
-                    " [/] Search or paste SC URL...".to_string()
+                if self.sc_typing {
+                    (format!(" Search/URL: {}▏", self.sc_tab.query), true)
+                } else if !self.sc_tab.breadcrumb.is_empty() && !self.sc_tab.items.is_empty() {
+                    (format!(" {}", self.sc_tab.breadcrumb), false)
                 } else {
-                    format!(" Search/URL: {}{cur}", self.sc_query)
+                    (" [/] Search or paste SC URL...".to_string(), false)
+                }
+            }
+            Tab::Spotify => {
+                if self.sp_typing {
+                    (format!(" Search/URL: {}▏", self.sp_tab.query), true)
+                } else if !self.sp_tab.breadcrumb.is_empty() && !self.sp_tab.items.is_empty() {
+                    (format!(" {}", self.sp_tab.breadcrumb), false)
+                } else {
+                    (" [/] Search or paste Spotify URL...".to_string(), false)
                 }
             }
         };
-        let sub_col = if self.tab == Tab::SoundCloud && self.sc_typing {
+        let sub_col = if sub_highlight {
             fg(theme.accent)
         } else {
             d_fg.clone()
         };
         lines.push(format!(
             "{pbg}{b_fg}│{sub_col}{}{b_fg}│\x1b[0m",
-            pad_right(&sub, inner)
+            clip_width(&pad_right(&sub, inner), inner, false)
         ));
         lines.push(format!("{pbg}{b_fg}├{}┤\x1b[0m", "─".repeat(inner)));
 
@@ -2677,12 +2958,23 @@ impl App {
                     }
                 }
             }
-            Tab::SoundCloud => {
-                if self.sc_loading {
-                    let spin = ["◐", "◓", "◑", "◒"][((self.frame_no / 3) as usize) % 4];
+            Tab::SoundCloud | Tab::Spotify => {
+                let tab = self.tab;
+                let provider_name = if tab == Tab::SoundCloud {
+                    "SoundCloud"
+                } else {
+                    "Spotify"
+                };
+                let state = if tab == Tab::SoundCloud {
+                    &mut self.sc_tab
+                } else {
+                    &mut self.sp_tab
+                };
+                if state.loading {
+                    let spin = ["◐", "◓", "◑", "◒"][((frame_no / 3) as usize) % 4];
                     for r in 0..list_h {
                         let m = if r == list_h / 2 {
-                            format!("{spin} Fetching from SoundCloud...")
+                            format!("{spin} Fetching from {provider_name}...")
                         } else {
                             String::new()
                         };
@@ -2692,23 +2984,36 @@ impl App {
                             pad_center(&m, inner)
                         ));
                     }
-                } else if self.sc_results.is_empty() {
-                    let err_txt = self.sc_error.clone().unwrap_or_default();
-                    let msgs: Vec<&str> = if !err_txt.is_empty() {
-                        vec!["", err_txt.as_str(), "", "Press [/] to try again"]
+                } else if state.items.is_empty() {
+                    let err_txt = state.error.clone().unwrap_or_default();
+                    let msgs: Vec<String> = if !err_txt.is_empty() {
+                        vec![
+                            String::new(),
+                            err_txt,
+                            String::new(),
+                            "Press [/] to try again".to_string(),
+                        ]
+                    } else if tab == Tab::SoundCloud {
+                        vec![
+                            String::new(),
+                            "SoundCloud (yt-dlp + mpv)".to_string(),
+                            String::new(),
+                            "[/] Search or paste track/set/user URL".to_string(),
+                            "Enter:Open/Play  a:Add  P:Play all".to_string(),
+                        ]
                     } else {
                         vec![
-                            "",
-                            "SoundCloud (yt-dlp + mpv)",
-                            "",
-                            "[/] Search or paste track/set URL",
-                            "Enter:Play/Load  a:Add  A:All  w:Save",
+                            String::new(),
+                            "Spotify (Web API + yt-dlp)".to_string(),
+                            String::new(),
+                            "[/] Search or paste Spotify URL".to_string(),
+                            "Enter:Open/Play  a:Add  P:Play all".to_string(),
                         ]
                     };
                     let sy = list_h.saturating_sub(msgs.len()) / 2;
                     for r in 0..list_h {
                         let m = if r >= sy && r - sy < msgs.len() {
-                            msgs[r - sy]
+                            msgs[r - sy].as_str()
                         } else {
                             ""
                         };
@@ -2718,21 +3023,27 @@ impl App {
                         ));
                     }
                 } else {
-                    let total = self.sc_results.len();
-                    if self.sc_cursor < self.sc_scroll {
-                        self.sc_scroll = self.sc_cursor;
-                    } else if self.sc_cursor >= self.sc_scroll + list_h {
-                        self.sc_scroll = self.sc_cursor + 1 - list_h;
+                    let total = state.items.len();
+                    let reserve = usize::from(state.loading_more);
+                    let vis_h = if reserve > 0 && list_h > 1 {
+                        list_h - 1
+                    } else {
+                        list_h
+                    };
+                    if state.cursor < state.scroll {
+                        state.scroll = state.cursor;
+                    } else if state.cursor >= state.scroll + vis_h {
+                        state.scroll = state.cursor + 1 - vis_h;
                     }
-                    self.sc_scroll = self.sc_scroll.min(total.saturating_sub(list_h));
-                    for r in 0..list_h {
-                        let idx = self.sc_scroll + r;
+                    state.scroll = state.scroll.min(total.saturating_sub(vis_h));
+                    for r in 0..vis_h {
+                        let idx = state.scroll + r;
                         if idx >= total {
                             lines.push(format!("{pbg}{b_fg}│{}│\x1b[0m", " ".repeat(inner)));
                             continue;
                         }
-                        let sc = &self.sc_results[idx];
-                        let is_sel = idx == self.sc_cursor;
+                        let item = &state.items[idx];
+                        let is_sel = idx == state.cursor;
                         let rbg = if is_sel { &sel_bg } else { &pbg };
                         let rfg = if is_sel {
                             fg(TEXT_MAIN)
@@ -2740,40 +3051,48 @@ impl App {
                             fg([194, 194, 208])
                         };
 
-                        // ستون راست: برای پلی‌لیست تعداد ترک، برای تک‌آهنگ مدت‌زمان
-                        let (right_txt, right_col) = if sc.is_playlist {
-                            let rt = match sc.track_count {
-                                Some(n) if n > 0 => format!("{n} trk"),
-                                _ => "PL".to_string(),
-                            };
-                            (rt, fg(theme.accent))
+                        let badge = item.badge();
+                        let right_txt = item.right_label();
+                        let right_col = if item.is_track() {
+                            d_fg.clone()
                         } else {
-                            let d = sc.duration.map(|d| fmt_time(Some(d))).unwrap_or_default();
-                            (d, d_fg.clone())
+                            fg(theme.accent)
                         };
                         let right_w = str_width(&right_txt);
                         let avail = inner.saturating_sub(right_w + 2);
 
-                        let left_s = if sc.is_playlist {
-                            // نشانگر ثابت‌عرض پلی‌لیست با رنگ accent + تعداد ترک
-                            let badge = match sc.track_count {
-                                Some(n) if n > 0 && n < 1000 => format!("[PL·{n:>3}]"),
-                                Some(n) if n >= 1000 => {
-                                    format!("{:<8}", format!("[PL·{}k]", (n / 1000).min(9)))
-                                }
-                                _ => "[PL    ]".to_string(),
-                            };
-                            let badge_txt: String = badge.chars().take(avail.min(8)).collect();
-                            let badge_w = str_width(&badge_txt);
-                            let rest = format!(" {} — {}", sc.artist, sc.title);
-                            let rest_s = pad_right(&rest, avail.saturating_sub(badge_w));
-                            format!("{rbg}{}{badge_txt}{rbg}{rfg}{rest_s}", fg(theme.accent))
-                        } else {
-                            let txt = format!(" ♪ {} — {}", sc.artist, sc.title);
-                            format!("{rfg}{}", pad_right(&txt, avail))
+                        let left_txt = match item.kind {
+                            CatalogKind::Track => {
+                                format!(" {} — {}", item.subtitle, item.title)
+                            }
+                            CatalogKind::Artist => format!(" {}", item.title),
+                            CatalogKind::Playlist | CatalogKind::Album => {
+                                format!(" {} — {}", item.title, item.subtitle)
+                            }
                         };
+                        let badge_col = if item.is_track() {
+                            rfg.clone()
+                        } else {
+                            fg(theme.accent)
+                        };
+                        let badge_txt: String = clip_width(&badge, avail, false);
+                        let badge_w = str_width(&badge_txt);
+                        let rest_avail = avail.saturating_sub(badge_w);
+                        let rest_txt = clip_width(&left_txt, rest_avail, false);
+                        let left_s = format!(
+                            "{rbg}{badge_col}{badge_txt}{rbg}{rfg}{}",
+                            pad_right(&rest_txt, rest_avail)
+                        );
                         lines.push(format!(
                             "{pbg}{b_fg}│{rbg}{left_s} {right_col}{right_txt} {pbg}{b_fg}│\x1b[0m"
+                        ));
+                    }
+                    if state.loading_more && vis_h < list_h {
+                        let spin = ["◐", "◓", "◑", "◒"][((frame_no / 3) as usize) % 4];
+                        let row = format!(" {spin} Loading more...");
+                        lines.push(format!(
+                            "{pbg}{b_fg}│{d_fg}{}{b_fg}│\x1b[0m",
+                            pad_right(&row, inner)
                         ));
                     }
                 }
@@ -2783,7 +3102,8 @@ impl App {
         let foot = match self.tab {
             Tab::Queue => " Tab:Switch  w:Save  t:Theme  +/-:Vol",
             Tab::Files => " Enter:Play  a:Queue  h:Up  y:Yazi",
-            Tab::SoundCloud => " /:Search/URL  Enter:Play/Load  a:Add  w:Save",
+            Tab::SoundCloud => " /:Search  Enter:Open  a:Add  P:All  h:Back",
+            Tab::Spotify => " /:Search  Enter:Open  a:Add  P:All  h:Back",
         };
         lines.push(format!(
             "{pbg}{b_fg}│{d_fg}{}{b_fg}│\x1b[0m",
@@ -3141,8 +3461,11 @@ impl App {
             let dt = loop_start.duration_since(self.last_tick).as_secs_f64();
             self.last_tick = loop_start;
 
-            self.poll_sc_results();
-            self.poll_sc_playlists();
+            self.poll_catalog_tabs();
+            match self.tab {
+                Tab::SoundCloud | Tab::Spotify => self.maybe_load_more_catalog(self.tab),
+                _ => {}
+            }
             self.poll_downloads();
             self.poll_ipc_targets();
             self.poll_prefetch();

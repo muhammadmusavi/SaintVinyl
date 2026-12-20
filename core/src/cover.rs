@@ -239,6 +239,7 @@ fn curl_bytes(url: &str) -> Option<Vec<u8>> {
 }
 
 fn fetch_url_cover(track_url: &str, hint: Option<&str>) -> Option<Arc<CoverData>> {
+    let track_url = track_url.strip_prefix("ytdl://").unwrap_or(track_url);
     let thumb_url = match hint {
         Some(u) if u.starts_with("http") => u.to_string(),
         _ => {

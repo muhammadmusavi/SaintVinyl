@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use vinyl_core::audio::AudioAnalyzer;
+use vinyl_core::catalog::{CatalogKind, CatalogTabState, Provider};
 use vinyl_core::cover::{CoverLookup, CoverManager};
 use vinyl_core::dsp::{self, AcousticProfile, AudioFxPreset};
 use vinyl_core::model::{
@@ -13,8 +14,12 @@ use vinyl_core::model::{
 };
 use vinyl_core::mpv::{MpvBackend, MpvSnapshot};
 use vinyl_core::soundcloud::{
-    is_soundcloud_url, spawn_download, spawn_resolve_playlist, spawn_resolve_stream_url,
-    spawn_search, ScTrack,
+    is_soundcloud_url, spawn_download, spawn_download_as, spawn_resolve_track_stream_url,
+    spawn_sc_page_stream, spawn_sc_playlist_stream, spawn_sc_search_stream, spawn_sc_user_stream,
+};
+use vinyl_core::spotify::{
+    is_spotify_url, spawn_sp_artist_stream, spawn_sp_collection_stream, spawn_sp_page_stream,
+    spawn_sp_search_stream,
 };
 use vinyl_core::visual::{
     pick_theme_for_key, AudioVisualState, StatNoiseRenderer, Theme, APP_BG, BORDER_DIM, H,
@@ -26,6 +31,7 @@ enum Tab {
     Queue,
     Files,
     SoundCloud,
+    Spotify,
 }
 
 fn col(c: [u8; 3]) -> Color32 {
@@ -186,6 +192,63 @@ fn paint_row(
     response
 }
 
+fn paint_catalog_row(
+    ui: &mut egui::Ui,
+    badge: &str,
+    badge_fg: Color32,
+    text: &str,
+    right: &str,
+    right_fg: Color32,
+    fg: Color32,
+    bg: Color32,
+    scroll_into_view: bool,
+) -> egui::Response {
+    let desired = egui::vec2(ui.available_width(), 23.0);
+    let (rect, response) = ui.allocate_exact_size(desired, egui::Sense::click());
+    if bg != Color32::TRANSPARENT {
+        ui.painter().rect_filled(rect, 0.0, bg);
+    }
+    if response.hovered() && bg == Color32::TRANSPARENT {
+        ui.painter()
+            .rect_filled(rect, 0.0, Color32::from_rgb(18, 18, 24));
+    }
+    let font = FontId::monospace(13.0);
+    let badge_galley = ui
+        .painter()
+        .layout_no_wrap(badge.to_string(), font.clone(), badge_fg);
+    let right_galley = ui
+        .painter()
+        .layout_no_wrap(right.to_string(), font.clone(), right_fg);
+    let center_y = rect.center().y;
+    let left_x = rect.left() + 6.0;
+    let badge_pos = egui::pos2(left_x, center_y - badge_galley.size().y * 0.5);
+    let text_x = left_x + badge_galley.size().x + 4.0;
+    let right_w = right_galley.size().x;
+    let right_pos = egui::pos2(
+        rect.right() - 6.0 - right_w,
+        center_y - right_galley.size().y * 0.5,
+    );
+    let text_max = (right_pos.x - 6.0 - text_x).max(0.0);
+    let text_galley = ui.painter().layout_no_wrap(text.to_string(), font, fg);
+    ui.painter().galley(badge_pos, badge_galley, badge_fg);
+    if text_max > 0.0 {
+        let clip = egui::Rect::from_min_max(
+            egui::pos2(text_x, rect.top()),
+            egui::pos2(text_x + text_max, rect.bottom()),
+        );
+        ui.painter().with_clip_rect(clip).galley(
+            egui::pos2(text_x, center_y - text_galley.size().y * 0.5),
+            text_galley,
+            fg,
+        );
+    }
+    ui.painter().galley(right_pos, right_galley, right_fg);
+    if scroll_into_view {
+        response.scroll_to_me(Some(egui::Align::Center));
+    }
+    response
+}
+
 fn flat_button(
     ui: &mut egui::Ui,
     label: &str,
@@ -255,16 +318,12 @@ struct SaintVinylApp {
     browse_entries: Vec<DirEntry>,
     browse_cursor: usize,
 
-    sc_query: String,
+    sc_tab: CatalogTabState,
+    sp_tab: CatalogTabState,
     sc_focus_requested: bool,
-    sc_results: Vec<ScTrack>,
-    sc_cursor: usize,
-    sc_loading: bool,
-    sc_error: Option<String>,
+    sp_focus_requested: bool,
     sc_auto_play: bool,
     sc_load_all_to_queue: bool,
-    sc_rx: Option<Receiver<Result<Vec<ScTrack>, String>>>,
-    sc_pl_rx: Option<(Receiver<Result<Vec<ScTrack>, String>>, bool, String)>,
 
     prefetch: PrefetchState,
     prefetch_fallback: Option<(u64, String, Instant)>,
@@ -332,16 +391,12 @@ impl SaintVinylApp {
             browse_dir: default_dir,
             browse_entries: Vec::new(),
             browse_cursor: 0,
-            sc_query: String::new(),
+            sc_tab: CatalogTabState::new(),
+            sp_tab: CatalogTabState::new(),
             sc_focus_requested: false,
-            sc_results: Vec::new(),
-            sc_cursor: 0,
-            sc_loading: false,
-            sc_error: None,
+            sp_focus_requested: false,
             sc_auto_play: false,
             sc_load_all_to_queue: false,
-            sc_rx: None,
-            sc_pl_rx: None,
             prefetch: PrefetchState::Idle,
             prefetch_fallback: None,
             dl_rx: None,
@@ -502,39 +557,213 @@ impl SaintVinylApp {
         self.set_toast(format!("♪ {title}"), 2.6);
     }
 
-    fn current_sc_index(&self) -> Option<usize> {
-        let cur = self.current_track()?;
-        let TrackSource::Url(url) = &cur.source else {
-            return None;
-        };
-        self.sc_results.iter().position(|sc| &sc.url == url)
+    fn active_catalog_tab(&self) -> Option<Tab> {
+        match self.tab {
+            Tab::SoundCloud if !self.sc_tab.items.is_empty() => Some(Tab::SoundCloud),
+            Tab::Spotify if !self.sp_tab.items.is_empty() => Some(Tab::Spotify),
+            _ => None,
+        }
     }
 
-    fn playable_sc_indices(&self) -> Vec<usize> {
-        self.sc_results
+    fn catalog_state_for_tab(&self, tab: Tab) -> Option<&CatalogTabState> {
+        match tab {
+            Tab::SoundCloud => Some(&self.sc_tab),
+            Tab::Spotify => Some(&self.sp_tab),
+            _ => None,
+        }
+    }
+
+    fn catalog_ctx_for_tab(tab: Tab) -> Option<NextCtx> {
+        match tab {
+            Tab::SoundCloud => Some(NextCtx::Sc),
+            Tab::Spotify => Some(NextCtx::Spotify),
+            _ => None,
+        }
+    }
+
+    fn current_catalog_index(&self, ctx: NextCtx) -> Option<usize> {
+        let state = match ctx {
+            NextCtx::Sc => &self.sc_tab,
+            NextCtx::Spotify => &self.sp_tab,
+            NextCtx::Queue => return None,
+        };
+        let cur = self.current_track()?;
+        let identity = cur.identity_key();
+        state.items.iter().position(|it| it.url == identity)
+    }
+
+    fn play_catalog_index(&mut self, tab: Tab, idx: usize) {
+        let state = match tab {
+            Tab::SoundCloud => &self.sc_tab,
+            Tab::Spotify => &self.sp_tab,
+            _ => return,
+        };
+        if state.items.is_empty() {
+            return;
+        }
+        let i = idx % state.items.len();
+        let chosen = state.items[i].clone();
+        if chosen.is_track() {
+            self.cancel_prefetch();
+            let qidx = self.queue.len();
+            self.queue.push(Track::from_catalog(chosen));
+            self.consecutive_errors = 0;
+            if tab == Tab::SoundCloud {
+                self.sc_tab.cursor = i;
+            } else {
+                self.sp_tab.cursor = i;
+            }
+            self.play_index(qidx);
+        } else {
+            self.open_catalog_item(tab, i);
+        }
+    }
+
+    fn open_catalog_item(&mut self, tab: Tab, idx: usize) {
+        let item = match tab {
+            Tab::SoundCloud => self.sc_tab.items.get(idx).cloned(),
+            Tab::Spotify => self.sp_tab.items.get(idx).cloned(),
+            _ => None,
+        };
+        let Some(item) = item else {
+            return;
+        };
+        if item.is_track() {
+            self.play_catalog_index(tab, idx);
+            return;
+        }
+        let (breadcrumb, rx) = match (tab, item.provider, item.kind) {
+            (Tab::SoundCloud, Provider::SoundCloud, CatalogKind::Artist) => (
+                format!("Account: {}", item.title),
+                spawn_sc_user_stream(item.id.clone(), None),
+            ),
+            (Tab::SoundCloud, Provider::SoundCloud, _) => (
+                format!("Playlist: {}", item.title),
+                spawn_sc_playlist_stream(item.url.clone(), None),
+            ),
+            (Tab::Spotify, Provider::Spotify, CatalogKind::Artist) => (
+                format!("Artist: {}", item.title),
+                spawn_sp_artist_stream(item.id.clone(), None),
+            ),
+            (Tab::Spotify, Provider::Spotify, CatalogKind::Album) => (
+                format!("Album: {}", item.title),
+                spawn_sp_collection_stream(CatalogKind::Album, item.id.clone(), None),
+            ),
+            (Tab::Spotify, Provider::Spotify, _) => (
+                format!("Playlist: {}", item.title),
+                spawn_sp_collection_stream(CatalogKind::Playlist, item.id.clone(), None),
+            ),
+            _ => return,
+        };
+        let state = if tab == Tab::SoundCloud {
+            &mut self.sc_tab
+        } else {
+            &mut self.sp_tab
+        };
+        state.push_history();
+        state.begin_view(breadcrumb, rx);
+        self.scroll_cursor_into_view = true;
+    }
+
+    fn catalog_back(&mut self, tab: Tab) {
+        let state = if tab == Tab::SoundCloud {
+            &mut self.sc_tab
+        } else {
+            &mut self.sp_tab
+        };
+        if state.pop_history() {
+            self.scroll_cursor_into_view = true;
+            self.set_toast("← Back", 1.2);
+        } else {
+            self.set_toast("No previous catalog view", 1.6);
+        }
+    }
+
+    fn load_more_catalog(&mut self, tab: Tab) {
+        let state = if tab == Tab::SoundCloud {
+            &mut self.sc_tab
+        } else {
+            &mut self.sp_tab
+        };
+        if state.loading || state.loading_more {
+            return;
+        }
+        let Some(cursor) = state.next_cursor.take() else {
+            return;
+        };
+        let rx = match tab {
+            Tab::SoundCloud => spawn_sc_page_stream(cursor),
+            Tab::Spotify => spawn_sp_page_stream(cursor),
+            _ => return,
+        };
+        state.begin_more(rx);
+    }
+
+    fn catalog_tracks(&self, tab: Tab) -> Vec<Track> {
+        let state = if tab == Tab::SoundCloud {
+            &self.sc_tab
+        } else {
+            &self.sp_tab
+        };
+        state
+            .items
             .iter()
-            .enumerate()
-            .filter(|(_, s)| !s.is_playlist)
-            .map(|(i, _)| i)
+            .filter(|it| it.is_track())
+            .cloned()
+            .map(Track::from_catalog)
             .collect()
     }
 
-    fn play_sc_index(&mut self, idx: usize) {
-        if self.sc_results.is_empty() {
+    fn catalog_add_all(&mut self, tab: Tab, play_now: bool) {
+        let tracks = self.catalog_tracks(tab);
+        if tracks.is_empty() {
+            self.set_toast("No tracks loaded in this view", 2.2);
             return;
         }
-        let i = idx % self.sc_results.len();
-        let chosen = self.sc_results[i].clone();
-        if chosen.is_playlist {
-            self.request_playlist_load(chosen, true);
-            return;
-        }
+        let start = self.queue.len();
+        let n = tracks.len();
         self.cancel_prefetch();
-        let qidx = self.queue.len();
-        self.queue.push(Track::from_sc(chosen));
-        self.consecutive_errors = 0;
-        self.sc_cursor = i;
-        self.play_index(qidx);
+        self.queue.extend(tracks);
+        if play_now {
+            self.consecutive_errors = 0;
+            self.play_index(start);
+            self.set_toast(format!("▶ Playing {n} track(s)"), 2.4);
+        } else {
+            self.set_toast(format!("+ Queued {n} track(s)"), 2.2);
+        }
+    }
+
+    fn poll_catalog_tabs(&mut self) {
+        let sc = self.sc_tab.poll(32);
+        if let Some(err) = sc.error {
+            self.sc_auto_play = false;
+            self.sc_load_all_to_queue = false;
+            self.set_toast(format!("✗ SoundCloud: {err}"), 4.0);
+        }
+        if self.sc_auto_play {
+            if let Some(idx) = sc.first_track {
+                self.sc_auto_play = false;
+                self.play_catalog_index(Tab::SoundCloud, idx);
+            }
+        }
+        if sc.page_done {
+            if self.sc_load_all_to_queue {
+                self.sc_load_all_to_queue = false;
+                self.sc_auto_play = false;
+                self.catalog_add_all(Tab::SoundCloud, true);
+                self.tab = Tab::Queue;
+            } else if self.sc_tab.items.is_empty() && self.sc_tab.error.is_none() {
+                self.sc_tab.error = Some("No tracks found".to_string());
+            }
+        }
+
+        let sp = self.sp_tab.poll(32);
+        if let Some(err) = sp.error {
+            self.set_toast(format!("✗ Spotify: {err}"), 4.0);
+        }
+        if sp.page_done && self.sp_tab.items.is_empty() && self.sp_tab.error.is_none() {
+            self.sp_tab.error = Some("No results found".to_string());
+        }
     }
 
     fn trigger_sc_search(&mut self, query: String) {
@@ -543,164 +772,29 @@ impl SaintVinylApp {
             return;
         }
         self.cancel_prefetch();
-        let (tx, rx) = mpsc::channel();
-        self.sc_rx = Some(rx);
-        self.sc_pl_rx = None;
-        self.sc_loading = true;
-        self.sc_error = None;
-        self.sc_cursor = 0;
+        let rx = spawn_sc_search_stream(q.clone(), self.sc_limit, None, self.cookies.clone());
+        self.sc_tab.begin_search(q.clone(), rx);
         if is_soundcloud_url(&q) {
+            self.sc_tab.breadcrumb = format!("SoundCloud: {q}");
             self.set_toast("Loading SoundCloud link/playlist...", 3.5);
         } else {
             self.set_toast(format!("Searching SoundCloud: {q}"), 3.0);
         }
-        spawn_search(q, self.sc_limit, self.cookies.clone(), tx);
     }
 
-    fn request_playlist_load(&mut self, sc: ScTrack, play_now: bool) {
-        if self.sc_pl_rx.is_some() {
-            self.set_toast("A playlist is already loading...", 2.2);
+    fn trigger_sp_search(&mut self, query: String) {
+        let q = query.trim().to_string();
+        if q.is_empty() {
             return;
         }
-        let title = sc.title.clone();
-        let preview = sc.artist.clone();
-        let rx = spawn_resolve_playlist(sc.url.clone(), self.cookies.clone());
-        self.sc_pl_rx = Some((rx, play_now, title.clone()));
-        if play_now {
-            self.set_toast(format!("Loading playlist: {title}..."), 4.0);
+        self.cancel_prefetch();
+        let rx = spawn_sp_search_stream(q.clone(), None);
+        self.sp_tab.begin_search(q.clone(), rx);
+        if is_spotify_url(&q) {
+            self.sp_tab.breadcrumb = format!("Spotify: {q}");
+            self.set_toast("Loading Spotify link...", 3.2);
         } else {
-            self.set_toast(
-                format!("Loading playlist to queue: {preview} — {title}..."),
-                4.0,
-            );
-        }
-    }
-
-    fn poll_sc_playlists(&mut self) {
-        let Some((rx, play_now, title)) = self.sc_pl_rx.take() else {
-            return;
-        };
-        match rx.try_recv() {
-            Ok(Ok(items)) => {
-                let tracks: Vec<Track> = items
-                    .into_iter()
-                    .filter(|s| !s.is_playlist)
-                    .map(Track::from_sc)
-                    .collect();
-                if tracks.is_empty() {
-                    self.set_toast(format!("✗ Playlist is empty: {title}"), 3.4);
-                    return;
-                }
-                let n = tracks.len();
-                if play_now {
-                    self.cancel_prefetch();
-                    self.queue = tracks;
-                    self.queue_cursor = 0;
-                    self.current_idx = None;
-                    self.consecutive_errors = 0;
-                    self.tab = Tab::Queue;
-                    self.play_index(0);
-                    self.set_toast(format!("▶ {title} ({n} tracks)"), 3.6);
-                } else {
-                    self.cancel_prefetch();
-                    let was_empty = self.queue.is_empty();
-                    let start = self.queue.len();
-                    self.queue.extend(tracks);
-                    if was_empty {
-                        self.consecutive_errors = 0;
-                        self.play_index(start);
-                    }
-                    self.set_toast(format!("+ Added {n} track(s) from {title}"), 3.4);
-                }
-            }
-            Ok(Err(err)) => {
-                self.set_toast(format!("✗ Playlist: {err}"), 4.2);
-            }
-            Err(TryRecvError::Empty) => {
-                self.sc_pl_rx = Some((rx, play_now, title));
-            }
-            Err(TryRecvError::Disconnected) => {
-                self.set_toast(format!("✗ Playlist load failed: {title}"), 3.4);
-            }
-        }
-    }
-
-    fn poll_sc_results(&mut self) {
-        let Some(rx) = self.sc_rx.take() else {
-            return;
-        };
-        match rx.try_recv() {
-            Ok(Ok(items)) => {
-                self.cancel_prefetch();
-                self.sc_loading = false;
-                let count = items.len();
-                self.sc_results = items;
-                self.sc_cursor = 0;
-                if count == 0 {
-                    self.sc_error = Some("No tracks found".to_string());
-                    self.sc_load_all_to_queue = false;
-                    self.sc_auto_play = false;
-                } else if self.sc_load_all_to_queue {
-                    self.sc_load_all_to_queue = false;
-                    self.sc_auto_play = false;
-                    let tracks: Vec<Track> = self
-                        .sc_results
-                        .iter()
-                        .filter(|s| !s.is_playlist)
-                        .cloned()
-                        .map(Track::from_sc)
-                        .collect();
-                    if tracks.is_empty() {
-                        self.set_toast("No single tracks in SoundCloud results", 3.0);
-                    } else {
-                        self.cancel_prefetch();
-                        let n = tracks.len();
-                        let start = self.queue.len();
-                        self.queue.extend(tracks);
-                        self.consecutive_errors = 0;
-                        self.play_index(start);
-                        self.tab = Tab::Queue;
-                        self.set_toast(format!("+ Loaded {n} SoundCloud track(s)"), 3.0);
-                    }
-                } else if self.sc_auto_play {
-                    self.sc_auto_play = false;
-                    if let Some(sc) = self.sc_results.iter().find(|s| !s.is_playlist).cloned() {
-                        let first = Track::from_sc(sc);
-                        let idx = self.queue.len();
-                        self.cancel_prefetch();
-                        self.queue.push(first);
-                        self.consecutive_errors = 0;
-                        self.play_index(idx);
-                    } else if let Some(pl) = self.sc_results.first().cloned() {
-                        self.request_playlist_load(pl, true);
-                    }
-                } else {
-                    let pls = self.sc_results.iter().filter(|s| s.is_playlist).count();
-                    if pls > 0 {
-                        self.set_toast(
-                            format!(
-                                "Loaded {count} item(s) ({pls} playlist) — Enter:Play/Load  A:All  a:Add  w:Save"
-                            ),
-                            3.2,
-                        );
-                    } else {
-                        self.set_toast(format!("Loaded {count} track(s) — Enter:Play  A:All"), 2.8);
-                    }
-                }
-            }
-            Ok(Err(err)) => {
-                self.sc_loading = false;
-                self.sc_auto_play = false;
-                self.sc_load_all_to_queue = false;
-                self.sc_error = Some(err.clone());
-                self.set_toast(err, 3.8);
-            }
-            Err(TryRecvError::Empty) => {
-                self.sc_rx = Some(rx);
-            }
-            Err(TryRecvError::Disconnected) => {
-                self.sc_loading = false;
-            }
+            self.set_toast(format!("Searching Spotify: {q}"), 3.0);
         }
     }
 
@@ -709,24 +803,117 @@ impl SaintVinylApp {
             self.set_toast("A download is already running...", 2.0);
             return;
         }
-        let target: Option<(String, String, bool, Option<usize>)> = match self.tab {
-            Tab::SoundCloud if !self.sc_results.is_empty() => {
-                let sc = &self.sc_results[self.sc_cursor];
-                Some((
-                    sc.url.clone(),
-                    sc.title.clone(),
-                    sc.is_playlist,
-                    sc.track_count,
-                ))
+
+        // Spotify catalog tab: fetch match audio directly via yt-dlp ytsearch1.
+        if self.tab == Tab::Spotify {
+            let Some(item) = self.sp_tab.items.get(self.sp_tab.cursor).cloned() else {
+                self.set_toast("Select a Spotify track to download", 2.6);
+                return;
+            };
+            if !item.is_track() {
+                self.set_toast("Select a Spotify track to download", 2.6);
+                return;
+            }
+            let artist = item.subtitle.trim();
+            let label = if artist.is_empty() {
+                item.title.trim().to_string()
+            } else {
+                format!("{artist} - {}", item.title.trim())
+            };
+            let query = item
+                .match_query
+                .clone()
+                .unwrap_or_else(|| format!("{artist} - {} audio", item.title.trim()));
+            let url = format!("ytsearch1:{}", query.trim());
+            let (tx, rx) = mpsc::channel();
+            self.dl_rx = Some(rx);
+            self.dl_active = true;
+            self.set_toast(format!("↓ Downloading: {label} → ~/Music"), 4.0);
+            spawn_download_as(
+                url,
+                label.clone(),
+                label,
+                music_home_dir(),
+                self.cookies.clone(),
+                tx,
+            );
+            return;
+        }
+
+        enum DlTarget {
+            Direct {
+                url: String,
+                label: String,
+                allow_playlist: bool,
+                track_count: Option<usize>,
+            },
+            Matched {
+                query: String,
+                label: String,
+            },
+        }
+
+        let target: Option<DlTarget> = match self.tab {
+            Tab::SoundCloud if !self.sc_tab.items.is_empty() => {
+                let item = &self.sc_tab.items[self.sc_tab.cursor];
+                if item.is_track() {
+                    Some(DlTarget::Direct {
+                        url: item.url.clone(),
+                        label: item.title.clone(),
+                        allow_playlist: false,
+                        track_count: None,
+                    })
+                } else if item.is_collection() {
+                    Some(DlTarget::Direct {
+                        url: item.url.clone(),
+                        label: item.title.clone(),
+                        allow_playlist: true,
+                        track_count: item.item_count,
+                    })
+                } else {
+                    None
+                }
             }
             Tab::Queue if !self.queue.is_empty() => {
                 let tr = &self.queue[self.queue_cursor];
                 match &tr.source {
-                    TrackSource::Url(u) => Some((u.clone(), tr.title.clone(), false, None)),
+                    TrackSource::Url(u) => Some(DlTarget::Direct {
+                        url: u.clone(),
+                        label: tr.title.clone(),
+                        allow_playlist: false,
+                        track_count: None,
+                    }),
+                    TrackSource::MatchedStream { query, .. } => {
+                        let label = match &tr.artist {
+                            Some(a) if !a.trim().is_empty() => {
+                                format!("{} - {}", a.trim(), tr.title.trim())
+                            }
+                            _ => tr.title.clone(),
+                        };
+                        Some(DlTarget::Matched {
+                            query: query.clone(),
+                            label,
+                        })
+                    }
                     TrackSource::Local(_) => {
                         self.current_track().and_then(|cur| match &cur.source {
-                            TrackSource::Url(u) => {
-                                Some((u.clone(), cur.title.clone(), false, None))
+                            TrackSource::Url(u) => Some(DlTarget::Direct {
+                                url: u.clone(),
+                                label: cur.title.clone(),
+                                allow_playlist: false,
+                                track_count: None,
+                            }),
+                            TrackSource::MatchedStream { query, .. } => {
+                                let label = match &cur.artist {
+                                    Some(a) if !a.trim().is_empty() => {
+                                        format!("{} - {}", a.trim(), cur.title.trim())
+                                    }
+                                    _ => cur.title.clone(),
+                                };
+                                Some(DlTarget::Matched {
+                                    query: query.clone(),
+                                    label,
+                                })
                             }
                             TrackSource::Local(_) => None,
                         })
@@ -734,33 +921,73 @@ impl SaintVinylApp {
                 }
             }
             _ => self.current_track().and_then(|cur| match &cur.source {
-                TrackSource::Url(u) => Some((u.clone(), cur.title.clone(), false, None)),
+                TrackSource::Url(u) => Some(DlTarget::Direct {
+                    url: u.clone(),
+                    label: cur.title.clone(),
+                    allow_playlist: false,
+                    track_count: None,
+                }),
+                TrackSource::MatchedStream { query, .. } => {
+                    let label = match &cur.artist {
+                        Some(a) if !a.trim().is_empty() => {
+                            format!("{} - {}", a.trim(), cur.title.trim())
+                        }
+                        _ => cur.title.clone(),
+                    };
+                    Some(DlTarget::Matched {
+                        query: query.clone(),
+                        label,
+                    })
+                }
                 TrackSource::Local(_) => None,
             }),
         };
-        let Some((url, label, allow_playlist, track_count)) = target else {
-            self.set_toast("Select or play a SoundCloud track to download", 2.6);
+
+        let Some(target) = target else {
+            self.set_toast("Select or play a remote track to download", 2.6);
             return;
         };
+
         let (tx, rx) = mpsc::channel();
         self.dl_rx = Some(rx);
         self.dl_active = true;
-        if allow_playlist {
-            let extra = track_count
-                .map(|n| format!(" ({n} tracks)"))
-                .unwrap_or_default();
-            self.set_toast(format!("↓ Saving playlist: {label}{extra} → ~/Music"), 4.2);
-        } else {
-            self.set_toast(format!("↓ Downloading: {label} → ~/Music"), 4.0);
+        match target {
+            DlTarget::Direct {
+                url,
+                label,
+                allow_playlist,
+                track_count,
+            } => {
+                if allow_playlist {
+                    let extra = track_count
+                        .map(|n| format!(" ({n} tracks)"))
+                        .unwrap_or_default();
+                    self.set_toast(format!("↓ Saving playlist: {label}{extra} → ~/Music"), 4.2);
+                } else {
+                    self.set_toast(format!("↓ Downloading: {label} → ~/Music"), 4.0);
+                }
+                spawn_download(
+                    url,
+                    label,
+                    music_home_dir(),
+                    self.cookies.clone(),
+                    allow_playlist,
+                    tx,
+                );
+            }
+            DlTarget::Matched { query, label } => {
+                self.set_toast(format!("↓ Downloading: {label} → ~/Music"), 4.0);
+                let url = format!("ytsearch1:{}", query.trim());
+                spawn_download_as(
+                    url,
+                    label.clone(),
+                    label,
+                    music_home_dir(),
+                    self.cookies.clone(),
+                    tx,
+                );
+            }
         }
-        spawn_download(
-            url,
-            label,
-            music_home_dir(),
-            self.cookies.clone(),
-            allow_playlist,
-            tx,
-        );
     }
 
     fn poll_downloads(&mut self) {
@@ -789,31 +1016,46 @@ impl SaintVinylApp {
     // ---------- Smart Prefetch (same logic as the TUI) ----------
 
     fn active_next_ctx(&self) -> NextCtx {
-        if self.tab == Tab::SoundCloud && !self.sc_results.is_empty() {
+        if self.tab == Tab::SoundCloud && !self.sc_tab.items.is_empty() {
             NextCtx::Sc
+        } else if self.tab == Tab::Spotify && !self.sp_tab.items.is_empty() {
+            NextCtx::Spotify
         } else {
             NextCtx::Queue
         }
     }
 
-    fn next_target_url(&self, ctx: NextCtx, idx: usize) -> Option<String> {
+    fn catalog_state(&self, ctx: NextCtx) -> Option<&CatalogTabState> {
+        match ctx {
+            NextCtx::Sc => Some(&self.sc_tab),
+            NextCtx::Spotify => Some(&self.sp_tab),
+            NextCtx::Queue => None,
+        }
+    }
+
+    fn next_target(&self, ctx: NextCtx, idx: usize) -> Option<(String, TrackSource)> {
         match ctx {
             NextCtx::Queue => {
                 let tr = self.queue.get(idx)?;
-                match &tr.source {
-                    TrackSource::Url(url) if is_soundcloud_url(url) => Some(url.clone()),
-                    _ => None,
+                if !tr.is_streamable_remote() {
+                    return None;
                 }
+                Some((tr.target(), tr.source.clone()))
             }
-            NextCtx::Sc => {
-                let sc = self.sc_results.get(idx)?;
-                if sc.is_playlist || !is_soundcloud_url(&sc.url) {
-                    None
-                } else {
-                    Some(sc.url.clone())
+            NextCtx::Sc | NextCtx::Spotify => {
+                let state = self.catalog_state(ctx)?;
+                let item = state.items.get(idx)?;
+                if !item.is_track() {
+                    return None;
                 }
+                let tr = Track::from_catalog(item.clone());
+                Some((tr.target(), tr.source.clone()))
             }
         }
+    }
+
+    fn next_target_url(&self, ctx: NextCtx, idx: usize) -> Option<String> {
+        self.next_target(ctx, idx).map(|(target, _)| target)
     }
 
     fn prefetch_context_valid(
@@ -889,28 +1131,33 @@ impl SaintVinylApp {
             return None;
         }
         match self.active_next_ctx() {
-            NextCtx::Sc => {
-                let len = self.sc_results.len();
-                let playable = self.playable_sc_indices();
+            NextCtx::Sc | NextCtx::Spotify => {
+                let ctx = self.active_next_ctx();
+                let state = match ctx {
+                    NextCtx::Sc => &self.sc_tab,
+                    NextCtx::Spotify => &self.sp_tab,
+                    NextCtx::Queue => return None,
+                };
+                let len = state.items.len();
+                let playable = state.playable_indices();
                 if playable.is_empty() {
                     return None;
                 }
-                let cur = self.current_sc_index().unwrap_or(self.sc_cursor);
+                let cur = self.current_catalog_index(ctx).unwrap_or(state.cursor);
                 if self.shuffle && playable.len() > 1 {
                     let mut nxt = playable[self.rand_idx(playable.len())];
                     if nxt == cur {
                         let pos = playable.iter().position(|&i| i == nxt).unwrap_or(0);
                         nxt = playable[(pos + 1) % playable.len()];
                     }
-                    return Some((NextCtx::Sc, nxt));
+                    return Some((ctx, nxt));
                 }
-                if let Some(nxt) =
-                    (cur.saturating_add(1)..len).find(|&i| !self.sc_results[i].is_playlist)
+                if let Some(nxt) = (cur.saturating_add(1)..len).find(|&i| state.items[i].is_track())
                 {
-                    return Some((NextCtx::Sc, nxt));
+                    return Some((ctx, nxt));
                 }
                 if self.repeat == RepeatMode::All {
-                    return playable.first().map(|&i| (NextCtx::Sc, i));
+                    return playable.first().map(|&i| (ctx, i));
                 }
                 None
             }
@@ -938,6 +1185,8 @@ impl SaintVinylApp {
         }
     }
 
+    /// فقط در ثانیه‌های پایانی ترک فعلی و فقط برای ترک بعدیِ SoundCloud،
+    /// لینک مستقیم را در پس‌زمینه استخراج می‌کند (مصرف نت حداقلی).
     fn maybe_start_prefetch(&mut self, snap: &MpvSnapshot) {
         if !matches!(self.prefetch, PrefetchState::Idle) {
             return;
@@ -966,15 +1215,16 @@ impl SaintVinylApp {
         let Some((ctx, next_idx)) = self.peek_next_index() else {
             return;
         };
-        let Some(orig_url) = self.next_target_url(ctx, next_idx) else {
+        let Some((orig_url, source)) = self.next_target(ctx, next_idx) else {
             return;
         };
-        let rx = spawn_resolve_stream_url(orig_url.clone(), self.cookies.clone());
+        let rx = spawn_resolve_track_stream_url(source.clone(), self.cookies.clone());
         self.prefetch = PrefetchState::Resolving {
             for_serial: self.track_serial,
             ctx,
             next_idx,
             orig_url,
+            source,
             rx,
         };
     }
@@ -1061,16 +1311,25 @@ impl SaintVinylApp {
                 }
                 (next_idx, self.queue[next_idx].title.clone())
             }
-            NextCtx::Sc => {
-                let Some(sc) = self.sc_results.get(next_idx).cloned() else {
+            NextCtx::Sc | NextCtx::Spotify => {
+                let state = match ctx {
+                    NextCtx::Sc => &self.sc_tab,
+                    NextCtx::Spotify => &self.sp_tab,
+                    NextCtx::Queue => return,
+                };
+                let Some(item) = state.items.get(next_idx).cloned() else {
                     return;
                 };
-                if sc.is_playlist {
+                if !item.is_track() {
                     return;
                 }
                 let qidx = self.queue.len();
-                self.queue.push(Track::from_sc(sc));
-                self.sc_cursor = next_idx;
+                self.queue.push(Track::from_catalog(item));
+                if ctx == NextCtx::Sc {
+                    self.sc_tab.cursor = next_idx;
+                } else {
+                    self.sp_tab.cursor = next_idx;
+                }
                 (qidx, self.queue[qidx].title.clone())
             }
         };
@@ -1078,6 +1337,8 @@ impl SaintVinylApp {
         self.queue_cursor = new_idx;
         self.track_serial = self.track_serial.wrapping_add(1);
         self.consecutive_errors = 0;
+        // اگر پروفایل آکوستیک عوض شده (مثلاً از فایل محلی به SoundCloud یا برعکس)،
+        // گراف لازم را ست می‌کنیم؛ در حالت SC→SC دست به af نمی‌زنیم تا گپ صوتی نباشد.
         if self.fx_preset != AudioFxPreset::Off {
             let prof = Self::resolve_fx_profile_for_track(self.current_track());
             if prof != self.fx_profile {
@@ -1087,6 +1348,7 @@ impl SaintVinylApp {
                 }
             }
         }
+        // حذف ورودی قبلی در mpv تا فقط ترک جاری (pos=0) در پلی‌لیست بماند.
         self.mpv.remove_playlist_index(0);
         self.prefetch = PrefetchState::Idle;
         self.prefetch_fallback = Some((self.track_serial, orig_url, Instant::now()));
@@ -1105,50 +1367,51 @@ impl SaintVinylApp {
                 return;
             }
         }
-        if self.tab == Tab::SoundCloud && !self.sc_results.is_empty() {
-            let len = self.sc_results.len();
+        if let Some(tab) = self.active_catalog_tab() {
+            let ctx = Self::catalog_ctx_for_tab(tab).unwrap_or(NextCtx::Queue);
+            let Some(state) = self.catalog_state_for_tab(tab) else {
+                return;
+            };
+            let playable = state.playable_indices();
+            if playable.is_empty() {
+                return;
+            }
+            let cur = self.current_catalog_index(ctx).unwrap_or(state.cursor);
             if auto && self.repeat == RepeatMode::One {
-                if let Some(cur) = self.current_idx {
-                    self.play_index(cur);
-                } else if let Some(idx) = self.playable_sc_indices().first().copied() {
-                    self.play_sc_index(idx);
+                if let Some(ci) = self.current_idx {
+                    self.play_index(ci);
+                } else {
+                    self.play_catalog_index(tab, playable[0]);
                 }
                 return;
             }
-            let cur = self.current_sc_index();
-            if self.shuffle && len > 1 {
-                let base = cur.unwrap_or(self.sc_cursor);
-                let playable = self.playable_sc_indices();
-                if playable.len() > 1 {
-                    let mut nxt = self.rand_idx(playable.len());
-                    if playable[nxt] == base {
-                        nxt = (nxt + 1) % playable.len();
-                    }
-                    self.play_sc_index(playable[nxt]);
-                    return;
-                } else if let Some(&only) = playable.first() {
-                    self.play_sc_index(only);
-                    return;
+            if self.shuffle && playable.len() > 1 {
+                let mut nxt = playable[self.rand_idx(playable.len())];
+                if nxt == cur {
+                    let pos = playable.iter().position(|&i| i == nxt).unwrap_or(0);
+                    nxt = playable[(pos + 1) % playable.len()];
                 }
+                self.play_catalog_index(tab, nxt);
+                return;
             }
-            let base = cur.unwrap_or(self.sc_cursor);
-            let nxt = (base + 1..len).find(|&i| !self.sc_results[i].is_playlist);
+            let len = state.items.len();
+            let nxt = (cur.saturating_add(1)..len).find(|&i| state.items[i].is_track());
             if let Some(i) = nxt {
-                self.play_sc_index(i);
-            } else if let Some(&first) = self.playable_sc_indices().first() {
+                self.play_catalog_index(tab, i);
+            } else if let Some(&first) = playable.first() {
                 if auto && self.repeat != RepeatMode::All {
                     self.cancel_prefetch();
                     self.prefetch_fallback = None;
                     self.mpv.stop();
-                    self.set_toast("■ SoundCloud list finished", 2.8);
+                    let tag = match tab {
+                        Tab::SoundCloud => "SoundCloud",
+                        Tab::Spotify => "Spotify",
+                        _ => "Catalog",
+                    };
+                    self.set_toast(format!("■ {tag} list finished"), 2.8);
                 } else {
-                    self.play_sc_index(first);
+                    self.play_catalog_index(tab, first);
                 }
-            } else {
-                self.cancel_prefetch();
-                self.prefetch_fallback = None;
-                self.mpv.stop();
-                self.set_toast("■ SoundCloud list finished", 2.8);
             }
             return;
         }
@@ -1184,19 +1447,27 @@ impl SaintVinylApp {
     }
 
     fn prev_track(&mut self, snap: &MpvSnapshot) {
-        if self.tab == Tab::SoundCloud && !self.sc_results.is_empty() {
+        if let Some(tab) = self.active_catalog_tab() {
             if snap.time > 3.5 && !snap.idle {
                 self.mpv.seek(-snap.time);
                 return;
             }
-            let len = self.sc_results.len();
-            let cur = self.current_sc_index().unwrap_or(self.sc_cursor);
-            let prev = (1..=len)
-                .map(|step| (cur + len - step) % len)
-                .find(|&i| !self.sc_results[i].is_playlist);
-            if let Some(i) = prev {
-                self.play_sc_index(i);
+            let ctx = Self::catalog_ctx_for_tab(tab).unwrap_or(NextCtx::Queue);
+            let Some(state) = self.catalog_state_for_tab(tab) else {
+                return;
+            };
+            let playable = state.playable_indices();
+            if playable.is_empty() {
+                return;
             }
+            let cur = self.current_catalog_index(ctx).unwrap_or(state.cursor);
+            let prev = playable
+                .iter()
+                .rev()
+                .copied()
+                .find(|&i| i < cur)
+                .unwrap_or(*playable.last().unwrap_or(&0));
+            self.play_catalog_index(tab, prev);
             return;
         }
         if self.queue.is_empty() {
@@ -1218,8 +1489,7 @@ impl SaintVinylApp {
     // ---------- Backend / queue actions ----------
 
     fn tick_backend(&mut self) -> MpvSnapshot {
-        self.poll_sc_results();
-        self.poll_sc_playlists();
+        self.poll_catalog_tabs();
         self.poll_downloads();
         self.poll_prefetch();
         self.validate_prefetch();
@@ -1374,11 +1644,20 @@ impl SaintVinylApp {
                     self.scroll_cursor_into_view = true;
                 }
             }
-            Tab::SoundCloud => {
-                let len = self.sc_results.len();
+            Tab::SoundCloud | Tab::Spotify => {
+                let len = match self.tab {
+                    Tab::SoundCloud => self.sc_tab.items.len(),
+                    Tab::Spotify => self.sp_tab.items.len(),
+                    _ => 0,
+                };
                 if len > 0 {
-                    self.sc_cursor =
-                        ((self.sc_cursor as i32 + delta).rem_euclid(len as i32)) as usize;
+                    if self.tab == Tab::SoundCloud {
+                        self.sc_tab.cursor =
+                            ((self.sc_tab.cursor as i32 + delta).rem_euclid(len as i32)) as usize;
+                    } else {
+                        self.sp_tab.cursor =
+                            ((self.sp_tab.cursor as i32 + delta).rem_euclid(len as i32)) as usize;
+                    }
                     self.scroll_cursor_into_view = true;
                 }
             }
@@ -1521,17 +1800,20 @@ impl SaintVinylApp {
                     }
                 }
             }
-            Tab::SoundCloud => {
-                if !self.sc_results.is_empty() {
-                    let idx = self.sc_cursor.min(self.sc_results.len() - 1);
-                    let chosen = self.sc_results[idx].clone();
-                    if chosen.is_playlist {
-                        self.request_playlist_load(chosen, true);
-                    } else {
-                        self.play_sc_index(idx);
-                    }
+            Tab::SoundCloud | Tab::Spotify => {
+                let tab = self.tab;
+                let (len, cursor) = if tab == Tab::SoundCloud {
+                    (self.sc_tab.items.len(), self.sc_tab.cursor)
                 } else {
+                    (self.sp_tab.items.len(), self.sp_tab.cursor)
+                };
+                if len > 0 {
+                    let idx = cursor.min(len - 1);
+                    self.open_catalog_item(tab, idx);
+                } else if tab == Tab::SoundCloud {
                     self.sc_focus_requested = true;
+                } else {
+                    self.sp_focus_requested = true;
                 }
             }
         }
@@ -1569,45 +1851,10 @@ impl SaintVinylApp {
                     }
                 }
             }
-            Tab::SoundCloud => {
-                if all {
-                    let tracks: Vec<ScTrack> = self
-                        .sc_results
-                        .iter()
-                        .filter(|s| !s.is_playlist)
-                        .cloned()
-                        .collect();
-                    if tracks.is_empty() {
-                        self.set_toast(
-                            "No single tracks here — Enter/a on a playlist to load",
-                            2.8,
-                        );
-                    } else {
-                        let was_empty = self.queue.is_empty();
-                        let cnt = tracks.len();
-                        self.cancel_prefetch();
-                        for sc in tracks {
-                            self.queue.push(Track::from_sc(sc));
-                        }
-                        self.set_toast(format!("+ Queued all {cnt} track(s)"), 2.4);
-                        if was_empty {
-                            self.play_index(0);
-                        }
-                    }
-                } else if let Some(chosen) = self.sc_results.get(self.sc_cursor).cloned() {
-                    if chosen.is_playlist {
-                        self.request_playlist_load(chosen, false);
-                    } else {
-                        let was_empty = self.queue.is_empty();
-                        let title = chosen.title.clone();
-                        self.cancel_prefetch();
-                        self.queue.push(Track::from_sc(chosen));
-                        self.set_toast(format!("+ Queued {title}"), 2.0);
-                        if was_empty {
-                            self.play_index(0);
-                        }
-                    }
-                }
+            Tab::SoundCloud | Tab::Spotify => {
+                let _ = all;
+                let tab = self.tab;
+                self.catalog_add_all(tab, false);
             }
         }
     }
@@ -1616,7 +1863,8 @@ impl SaintVinylApp {
 
     fn handle_input(&mut self, ctx: &egui::Context, snap: &MpvSnapshot) {
         let sc_input_id = egui::Id::new("sc_query_input");
-        let typing = ctx.memory(|m| m.has_focus(sc_input_id));
+        let sp_input_id = egui::Id::new("sp_query_input");
+        let typing = ctx.memory(|m| m.has_focus(sc_input_id) || m.has_focus(sp_input_id));
         let mut keys: Vec<(egui::Key, egui::Modifiers)> = Vec::new();
         let mut texts: Vec<String> = Vec::new();
         ctx.input(|i| {
@@ -1642,6 +1890,7 @@ impl SaintVinylApp {
                 if key == egui::Key::Escape {
                     ctx.memory_mut(|m| {
                         m.surrender_focus(sc_input_id);
+                        m.surrender_focus(sp_input_id);
                     });
                 }
             }
@@ -1655,7 +1904,8 @@ impl SaintVinylApp {
                     self.tab = match self.tab {
                         Tab::Queue => Tab::Files,
                         Tab::Files => Tab::SoundCloud,
-                        Tab::SoundCloud => Tab::Queue,
+                        Tab::SoundCloud => Tab::Spotify,
+                        Tab::Spotify => Tab::Queue,
                     };
                 }
                 egui::Key::Enter => self.activate_selected(),
@@ -1672,11 +1922,11 @@ impl SaintVinylApp {
                     _ => {}
                 },
                 egui::Key::Delete => self.delete_queue_selected(),
-                egui::Key::Backspace => {
-                    if self.tab == Tab::Files {
-                        self.files_up();
-                    }
-                }
+                egui::Key::Backspace => match self.tab {
+                    Tab::Files => self.files_up(),
+                    Tab::SoundCloud | Tab::Spotify => self.catalog_back(self.tab),
+                    _ => {}
+                },
                 _ => {}
             }
         }
@@ -1695,20 +1945,35 @@ impl SaintVinylApp {
                     self.consecutive_errors = 0;
                     self.next_track(false);
                 }
-                'p' | 'P' | '<' | '[' => {
+                'p' | '<' | '[' => {
                     self.consecutive_errors = 0;
                     self.prev_track(snap);
+                }
+                'P' => {
+                    if matches!(self.tab, Tab::SoundCloud | Tab::Spotify) {
+                        let tab = self.tab;
+                        self.catalog_add_all(tab, true);
+                    } else {
+                        self.consecutive_errors = 0;
+                        self.prev_track(snap);
+                    }
                 }
                 '1' => self.tab = Tab::Queue,
                 '2' => self.tab = Tab::Files,
                 '3' => self.tab = Tab::SoundCloud,
-                '/' => {
-                    self.tab = Tab::SoundCloud;
-                    self.sc_query.clear();
-                    self.sc_focus_requested = true;
-                }
-                'a' => self.add_selected(false),
-                'A' => self.add_selected(true),
+                '4' => self.tab = Tab::Spotify,
+                '/' => match self.tab {
+                    Tab::Spotify => {
+                        self.sp_tab.query.clear();
+                        self.sp_focus_requested = true;
+                    }
+                    _ => {
+                        self.tab = Tab::SoundCloud;
+                        self.sc_tab.query.clear();
+                        self.sc_focus_requested = true;
+                    }
+                },
+                'a' | 'A' => self.add_selected(false),
                 'd' | 'D' => self.delete_queue_selected(),
                 'c' | 'C' => self.clear_queue(),
                 'w' | 'W' => self.trigger_download_selected(),
@@ -1761,11 +2026,11 @@ impl SaintVinylApp {
                 }
                 'j' | 'J' => self.move_cursor(1),
                 'k' | 'K' => self.move_cursor(-1),
-                'h' | 'H' => {
-                    if self.tab == Tab::Files {
-                        self.files_up();
-                    }
-                }
+                'h' | 'H' => match self.tab {
+                    Tab::Files => self.files_up(),
+                    Tab::SoundCloud | Tab::Spotify => self.catalog_back(self.tab),
+                    _ => {}
+                },
                 'l' | 'L' => {
                     if self.tab != Tab::Queue {
                         self.activate_selected();
@@ -1833,9 +2098,13 @@ impl SaintVinylApp {
     }
 
     fn sync_cover_art(&mut self, ctx: &egui::Context) {
-        let track_info = self
-            .current_track()
-            .map(|tr| (tr.target(), tr.is_url(), tr.thumbnail.clone()));
+        let track_info = self.current_track().map(|tr| {
+            (
+                tr.identity_key(),
+                tr.is_streamable_remote(),
+                tr.thumbnail.clone(),
+            )
+        });
         if let Some((key, is_url, hint)) = track_info {
             match self.covers.get_or_fetch(&key, is_url, hint.as_deref()) {
                 CoverLookup::Found(cover) => {
@@ -1881,17 +2150,28 @@ impl SaintVinylApp {
 
     fn prefetch_upcoming_covers(&mut self) {
         match self.active_next_ctx() {
-            NextCtx::Sc => {
+            NextCtx::Sc | NextCtx::Spotify => {
+                let ctx = self.active_next_ctx();
+                let state = match ctx {
+                    NextCtx::Sc => &self.sc_tab,
+                    NextCtx::Spotify => &self.sp_tab,
+                    NextCtx::Queue => return,
+                };
                 let start = self
-                    .current_sc_index()
+                    .current_catalog_index(ctx)
                     .map(|i| i + 1)
-                    .unwrap_or(self.sc_cursor);
+                    .unwrap_or(state.cursor);
                 let mut count = 0usize;
-                for sc in self.sc_results.iter().skip(start) {
-                    if sc.is_playlist {
+                for item in state.items.iter().skip(start) {
+                    if !item.is_track() {
                         continue;
                     }
-                    self.covers.prefetch(&sc.url, true, sc.thumbnail.as_deref());
+                    let tr = Track::from_catalog(item.clone());
+                    self.covers.prefetch(
+                        &tr.identity_key(),
+                        tr.is_streamable_remote(),
+                        tr.thumbnail.as_deref(),
+                    );
                     count += 1;
                     if count >= 2 {
                         break;
@@ -1901,8 +2181,9 @@ impl SaintVinylApp {
             NextCtx::Queue => {
                 let start = self.current_idx.map(|i| i + 1).unwrap_or(0);
                 for tr in self.queue.iter().skip(start).take(2) {
+                    let is_remote = tr.is_streamable_remote();
                     self.covers
-                        .prefetch(&tr.target(), tr.is_url(), tr.thumbnail.as_deref());
+                        .prefetch(&tr.identity_key(), is_remote, tr.thumbnail.as_deref());
                 }
             }
         }
@@ -2284,6 +2565,17 @@ impl SaintVinylApp {
                     {
                         self.tab = Tab::SoundCloud;
                     }
+                    if tab_button(
+                        ui,
+                        " 4:SP ",
+                        self.tab == Tab::Spotify,
+                        accent,
+                        col(BORDER_DIM),
+                    )
+                    .clicked()
+                    {
+                        self.tab = Tab::Spotify;
+                    }
                 });
                 ui.add_space(4.0);
 
@@ -2354,40 +2646,176 @@ impl SaintVinylApp {
                             );
                         });
                     }
-                    Tab::SoundCloud => {
+                    Tab::SoundCloud | Tab::Spotify => {
+                        let tab = self.tab;
+                        let is_sc = tab == Tab::SoundCloud;
+                        let input_id = if is_sc {
+                            egui::Id::new("sc_query_input")
+                        } else {
+                            egui::Id::new("sp_query_input")
+                        };
+                        let hint = if is_sc {
+                            "Search or paste SoundCloud URL..."
+                        } else {
+                            "Search or paste Spotify URL..."
+                        };
+                        let mut do_search = false;
+                        {
+                            let (query, focus_req) = if is_sc {
+                                (&mut self.sc_tab.query, &mut self.sc_focus_requested)
+                            } else {
+                                (&mut self.sp_tab.query, &mut self.sp_focus_requested)
+                            };
+                            ui.horizontal(|ui| {
+                                let resp = ui.add(
+                                    egui::TextEdit::singleline(query)
+                                        .id(input_id)
+                                        .hint_text(hint)
+                                        .desired_width((ui.available_width() - 72.0).max(80.0))
+                                        .font(FontId::monospace(13.0))
+                                        .text_color(col(TEXT_MAIN)),
+                                );
+                                if *focus_req {
+                                    resp.request_focus();
+                                    *focus_req = false;
+                                }
+                                if resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                {
+                                    do_search = true;
+                                    ui.memory_mut(|m| m.surrender_focus(resp.id));
+                                }
+                                if flat_button(ui, "Search", accent, true, accent, col(BORDER_DIM))
+                                    .clicked()
+                                {
+                                    do_search = true;
+                                    ui.memory_mut(|m| m.surrender_focus(resp.id));
+                                }
+                            });
+                        }
+                        if do_search {
+                            let q = if is_sc {
+                                self.sc_tab.query.clone()
+                            } else {
+                                self.sp_tab.query.clone()
+                            };
+                            if is_sc {
+                                self.trigger_sc_search(q);
+                            } else {
+                                self.trigger_sp_search(q);
+                            }
+                        }
+
+                        let state = if is_sc { &self.sc_tab } else { &self.sp_tab };
+                        let breadcrumb = state.breadcrumb.clone();
+                        let has_next = state.next_cursor.is_some();
+                        let loading_more = state.loading_more;
+                        let loading = state.loading;
+
+                        let mut do_back = false;
+                        let mut do_add = false;
+                        let mut do_play_all = false;
+                        let mut do_load_more = false;
                         ui.horizontal(|ui| {
-                            let resp = ui.add(
-                                egui::TextEdit::singleline(&mut self.sc_query)
-                                    .id(egui::Id::new("sc_query_input"))
-                                    .hint_text("Search or paste SoundCloud URL...")
-                                    .desired_width((ui.available_width() - 72.0).max(80.0))
-                                    .font(FontId::monospace(13.0))
-                                    .text_color(col(TEXT_MAIN)),
-                            );
-                            if self.sc_focus_requested {
-                                resp.request_focus();
-                                self.sc_focus_requested = false;
-                            }
-                            if resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                                let q = self.sc_query.clone();
-                                ui.memory_mut(|m| m.surrender_focus(resp.id));
-                                self.trigger_sc_search(q);
-                            }
-                            if flat_button(ui, "Search", accent, true, accent, col(BORDER_DIM))
-                                .clicked()
+                            if flat_button(
+                                ui,
+                                "← Back",
+                                col(TEXT_MAIN),
+                                false,
+                                accent,
+                                col(BORDER_DIM),
+                            )
+                            .clicked()
                             {
-                                let q = self.sc_query.clone();
-                                ui.memory_mut(|m| m.surrender_focus(resp.id));
-                                self.trigger_sc_search(q);
+                                do_back = true;
+                            }
+                            if flat_button(
+                                ui,
+                                "a Add",
+                                col(TEXT_MAIN),
+                                false,
+                                accent,
+                                col(BORDER_DIM),
+                            )
+                            .clicked()
+                            {
+                                do_add = true;
+                            }
+                            if flat_button(
+                                ui,
+                                "P Play All",
+                                col(TEXT_MAIN),
+                                false,
+                                accent,
+                                col(BORDER_DIM),
+                            )
+                            .clicked()
+                            {
+                                do_play_all = true;
+                            }
+                            if has_next && !loading && !loading_more {
+                                if flat_button(
+                                    ui,
+                                    "Load more",
+                                    accent,
+                                    false,
+                                    accent,
+                                    col(BORDER_DIM),
+                                )
+                                .clicked()
+                                {
+                                    do_load_more = true;
+                                }
+                            }
+                            if loading_more {
+                                ui.label(
+                                    RichText::new("◐ Loading more...")
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(col(TEXT_DIM)),
+                                );
+                            }
+                            if !breadcrumb.is_empty() {
+                                let mut crumbs = breadcrumb;
+                                if crumbs.chars().count() > 28 {
+                                    crumbs = format!(
+                                        "…{}",
+                                        crumbs
+                                            .chars()
+                                            .skip(crumbs.chars().count() - 27)
+                                            .collect::<String>()
+                                    );
+                                }
+                                ui.label(
+                                    RichText::new(crumbs)
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(col(TEXT_DIM)),
+                                );
                             }
                         });
+                        if do_back {
+                            self.catalog_back(tab);
+                        }
+                        if do_add {
+                            self.catalog_add_all(tab, false);
+                        }
+                        if do_play_all {
+                            self.catalog_add_all(tab, true);
+                        }
+                        if do_load_more {
+                            self.load_more_catalog(tab);
+                        }
                     }
                 }
                 ui.add_space(2.0);
                 ui.separator();
 
                 let list_h = (ui.available_height() - 26.0).max(80.0);
-                egui::ScrollArea::vertical()
+                let mut clicked_queue: Option<usize> = None;
+                let mut clicked_item: Option<usize> = None;
+                let mut load_more_due = false;
+                let catalog_tab = self.tab;
+                let scroll_out = egui::ScrollArea::vertical()
                     .id_salt(("list", self.tab as u8))
                     .max_height(list_h)
                     .auto_shrink([false, false])
@@ -2400,7 +2828,7 @@ impl SaintVinylApp {
                                     "Queue is empty",
                                     "",
                                     "Drop audio files/folders here",
-                                    "[2] Browse ~/Music  •  [/] SoundCloud",
+                                    "[2] Browse ~/Music  •  [/] Search  •  [4] Spotify",
                                 ] {
                                     ui.vertical_centered(|ui| {
                                         ui.label(
@@ -2412,12 +2840,14 @@ impl SaintVinylApp {
                                     });
                                 }
                             } else {
-                                let mut clicked = None;
                                 for idx in 0..self.queue.len() {
                                     let tr = &self.queue[idx];
                                     let is_cur = self.current_idx == Some(idx);
                                     let is_sel = idx == self.queue_cursor;
-                                    let badge = if tr.is_url() { "SC " } else { "" };
+                                    let badge = tr
+                                        .provider_tag()
+                                        .map(|t| format!("{t} "))
+                                        .unwrap_or_default();
                                     let marker = if is_cur {
                                         if playing {
                                             "♪ ".to_string()
@@ -2442,13 +2872,8 @@ impl SaintVinylApp {
                                     };
                                     let resp = paint_row(ui, &lbl, fg, bg, is_sel && auto_scroll);
                                     if resp.clicked() {
-                                        clicked = Some(idx);
+                                        clicked_queue = Some(idx);
                                     }
-                                }
-                                if let Some(idx) = clicked {
-                                    self.queue_cursor = idx;
-                                    self.consecutive_errors = 0;
-                                    self.play_index(idx);
                                 }
                             }
                         }
@@ -2464,7 +2889,6 @@ impl SaintVinylApp {
                                     );
                                 });
                             } else {
-                                let mut clicked = None;
                                 for idx in 0..self.browse_entries.len() {
                                     let ent = &self.browse_entries[idx];
                                     let is_sel = idx == self.browse_cursor;
@@ -2484,53 +2908,60 @@ impl SaintVinylApp {
                                     let lbl = format!("{pfx}{}", ent.label);
                                     let resp = paint_row(ui, &lbl, fg, bg, is_sel && auto_scroll);
                                     if resp.clicked() {
-                                        clicked = Some(idx);
-                                    }
-                                }
-                                if let Some(idx) = clicked {
-                                    self.browse_cursor = idx;
-                                    if let Some(ent) = self.browse_entries.get(idx).cloned() {
-                                        if ent.is_dir {
-                                            self.browse_dir = ent.path;
-                                            self.browse_cursor = 0;
-                                            self.refresh_browser();
-                                        } else {
-                                            self.queue_file_siblings(ent.path);
-                                        }
+                                        clicked_item = Some(idx);
                                     }
                                 }
                             }
                         }
-                        Tab::SoundCloud => {
-                            if self.sc_loading {
+                        Tab::SoundCloud | Tab::Spotify => {
+                            let tab = self.tab;
+                            let provider_name = if tab == Tab::SoundCloud {
+                                "SoundCloud"
+                            } else {
+                                "Spotify"
+                            };
+                            let state = if tab == Tab::SoundCloud {
+                                &self.sc_tab
+                            } else {
+                                &self.sp_tab
+                            };
+                            if state.loading {
                                 ui.add_space(24.0);
                                 let spin = ["◐", "◓", "◑", "◒"][((self.clock * 4.0) as usize) % 4];
                                 ui.vertical_centered(|ui| {
                                     ui.label(
                                         RichText::new(format!(
-                                            "{spin} Fetching from SoundCloud..."
+                                            "{spin} Fetching from {provider_name}..."
                                         ))
                                         .monospace()
                                         .size(12.0)
                                         .color(accent),
                                     );
                                 });
-                            } else if self.sc_results.is_empty() {
+                            } else if state.items.is_empty() {
                                 ui.add_space(24.0);
-                                let msgs: Vec<String> = if let Some(err) = &self.sc_error {
+                                let msgs: Vec<String> = if let Some(err) = &state.error {
                                     vec![
                                         String::new(),
                                         err.clone(),
                                         String::new(),
                                         "Press [/] to try again".to_string(),
                                     ]
-                                } else {
+                                } else if tab == Tab::SoundCloud {
                                     vec![
                                         String::new(),
                                         "SoundCloud (yt-dlp + mpv)".to_string(),
                                         String::new(),
-                                        "[/] Search or paste track/set URL".to_string(),
-                                        "Enter:Play/Load  a:Add  A:All  w:Save".to_string(),
+                                        "[/] Search or paste track/set/user URL".to_string(),
+                                        "Enter:Open/Play  a:Add  P:Play all".to_string(),
+                                    ]
+                                } else {
+                                    vec![
+                                        String::new(),
+                                        "Spotify (Web API + yt-dlp)".to_string(),
+                                        String::new(),
+                                        "[/] Search or paste Spotify URL".to_string(),
+                                        "Enter:Open/Play  a:Add  P:Play all".to_string(),
                                     ]
                                 };
                                 for m in msgs {
@@ -2544,29 +2975,13 @@ impl SaintVinylApp {
                                     });
                                 }
                             } else {
-                                let mut clicked = None;
-                                for idx in 0..self.sc_results.len() {
-                                    let sc = &self.sc_results[idx];
-                                    let is_sel = idx == self.sc_cursor;
-                                    let current_url =
-                                        self.current_track().and_then(|tr| match &tr.source {
-                                            TrackSource::Url(u) => Some(u.as_str()),
-                                            _ => None,
-                                        });
-                                    let is_cur = current_url == Some(sc.url.as_str());
-                                    let text = if sc.is_playlist {
-                                        let badge = match sc.track_count {
-                                            Some(n) if n > 0 => format!("[PL·{n}]"),
-                                            _ => "[PL]".to_string(),
-                                        };
-                                        format!(" {badge} {} — {}", sc.artist, sc.title)
-                                    } else {
-                                        let dur = sc
-                                            .duration
-                                            .map(|d| fmt_time(Some(d)))
-                                            .unwrap_or_default();
-                                        format!(" ♪ {} — {}   {dur}", sc.artist, sc.title)
-                                    };
+                                let current_identity =
+                                    self.current_track().map(|tr| tr.identity_key());
+                                for idx in 0..state.items.len() {
+                                    let item = &state.items[idx];
+                                    let is_sel = idx == state.cursor;
+                                    let is_cur =
+                                        current_identity.as_deref() == Some(item.url.as_str());
                                     let fg = if is_cur {
                                         accent
                                     } else if is_sel {
@@ -2579,28 +2994,118 @@ impl SaintVinylApp {
                                     } else {
                                         Color32::TRANSPARENT
                                     };
-                                    let resp = paint_row(ui, &text, fg, bg, is_sel && auto_scroll);
+                                    let badge = item.badge();
+                                    let right = item.right_label();
+                                    let badge_fg = if item.is_track() { fg } else { accent };
+                                    let right_fg = if item.is_track() {
+                                        col(TEXT_DIM)
+                                    } else {
+                                        accent
+                                    };
+                                    let text = match item.kind {
+                                        CatalogKind::Track => {
+                                            format!("{} — {}", item.subtitle, item.title)
+                                        }
+                                        CatalogKind::Artist => item.title.clone(),
+                                        CatalogKind::Playlist | CatalogKind::Album => {
+                                            format!("{} — {}", item.title, item.subtitle)
+                                        }
+                                    };
+                                    let resp = paint_catalog_row(
+                                        ui,
+                                        &badge,
+                                        badge_fg,
+                                        &text,
+                                        &right,
+                                        right_fg,
+                                        fg,
+                                        bg,
+                                        is_sel && auto_scroll,
+                                    );
                                     if resp.clicked() {
-                                        clicked = Some(idx);
+                                        clicked_item = Some(idx);
                                     }
                                 }
-                                if let Some(idx) = clicked {
-                                    self.sc_cursor = idx;
-                                    let chosen = self.sc_results[idx].clone();
-                                    if chosen.is_playlist {
-                                        self.request_playlist_load(chosen, true);
-                                    } else {
-                                        self.play_sc_index(idx);
-                                    }
+                                if state.loading_more {
+                                    ui.add_space(4.0);
+                                    ui.vertical_centered(|ui| {
+                                        ui.label(
+                                            RichText::new("◐ Loading more...")
+                                                .monospace()
+                                                .size(11.0)
+                                                .color(col(TEXT_DIM)),
+                                        );
+                                    });
+                                } else if state.next_cursor.is_some() {
+                                    ui.add_space(4.0);
+                                    ui.vertical_centered(|ui| {
+                                        if flat_button(
+                                            ui,
+                                            "Load more",
+                                            col(TEXT_DIM),
+                                            false,
+                                            accent,
+                                            col(BORDER_DIM),
+                                        )
+                                        .clicked()
+                                        {
+                                            load_more_due = true;
+                                        }
+                                    });
                                 }
                             }
                         }
                     });
 
+                if matches!(catalog_tab, Tab::SoundCloud | Tab::Spotify) {
+                    let content_h = scroll_out.content_size.y;
+                    let view_h = scroll_out.inner_rect.height();
+                    if content_h > view_h + 4.0
+                        && view_h > 0.0
+                        && scroll_out.state.offset.y + view_h >= content_h * 0.85
+                    {
+                        load_more_due = true;
+                    }
+                }
+
+                if let Some(idx) = clicked_queue {
+                    self.queue_cursor = idx;
+                    self.consecutive_errors = 0;
+                    self.play_index(idx);
+                }
+                if let Some(idx) = clicked_item {
+                    match catalog_tab {
+                        Tab::Files => {
+                            if let Some(ent) = self.browse_entries.get(idx).cloned() {
+                                if ent.is_dir {
+                                    self.browse_dir = ent.path;
+                                    self.browse_cursor = 0;
+                                    self.refresh_browser();
+                                } else {
+                                    self.queue_file_siblings(ent.path);
+                                }
+                            }
+                        }
+                        Tab::SoundCloud | Tab::Spotify => {
+                            if catalog_tab == Tab::SoundCloud {
+                                self.sc_tab.cursor = idx;
+                            } else {
+                                self.sp_tab.cursor = idx;
+                            }
+                            self.open_catalog_item(catalog_tab, idx);
+                        }
+                        _ => {}
+                    }
+                }
+                if load_more_due && matches!(catalog_tab, Tab::SoundCloud | Tab::Spotify) {
+                    self.load_more_catalog(catalog_tab);
+                }
+
                 let foot = match self.tab {
                     Tab::Queue => " Tab:Switch  w:Save  t:Theme  +/-:Vol",
                     Tab::Files => " Enter:Play  a:Queue  h:Up  Open:Native",
-                    Tab::SoundCloud => " /:Search/URL  Enter:Play/Load  a:Add  w:Save",
+                    Tab::SoundCloud => " /:Search  Enter:Open  a:Add  P:Play all  w:Save",
+                    Tab::Spotify => " /:Search  Enter:Open  a:Add  P:Play all  w:Save",
                 };
                 ui.label(
                     RichText::new(foot)
@@ -2629,12 +3134,13 @@ impl eframe::App for SaintVinylApp {
         let dt = now.duration_since(self.last_tick).as_secs_f32();
         self.last_tick = now;
 
-        // Keep keyboard focus only on the SoundCloud text box; buttons must not
+        // Keep keyboard focus only on the catalog search boxes; buttons must not
         // swallow Space/Enter shortcuts after tabbing or clicking.
         let sc_input_id = egui::Id::new("sc_query_input");
+        let sp_input_id = egui::Id::new("sp_query_input");
         ctx.memory_mut(|m| {
             if let Some(focused) = m.focused() {
-                if focused != sc_input_id {
+                if focused != sc_input_id && focused != sp_input_id {
                     m.surrender_focus(focused);
                 }
             }
@@ -2701,7 +3207,7 @@ impl eframe::App for SaintVinylApp {
                             .color(msg_col),
                     );
                 });
-                let help = "[Space]Play [n/p]Skip [1/2/3]Tabs [/]SC [a/A]Add [d/c]Del/Clear [w]Save [e]FX [v]Vis [t]Theme [r]Rep [s]Shuf [q]Quit";
+                let help = "[Space]Play [n/p]Skip [1/2/3/4]Tabs [/]Search [a]Add [P]Play all [d/c]Del/Clear [w]Save [e]FX [v]Vis [t]Theme [r]Rep [s]Shuf [q]Quit";
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(help)
@@ -2828,8 +3334,15 @@ fn main() -> eframe::Result {
             for t in targets {
                 if is_soundcloud_url(&t) {
                     app.tab = Tab::SoundCloud;
-                    app.sc_query = t.clone();
+                    app.sc_tab.query = t.clone();
                     app.trigger_sc_search(t);
+                    any_path = true;
+                    break;
+                }
+                if is_spotify_url(&t) {
+                    app.tab = Tab::Spotify;
+                    app.sp_tab.query = t.clone();
+                    app.trigger_sp_search(t);
                     any_path = true;
                     break;
                 }
@@ -2844,7 +3357,7 @@ fn main() -> eframe::Result {
             }
             if !any_path {
                 app.set_toast(
-                    "[Space]Play  [/]SoundCloud  [2]Files  Drop files/folders",
+                    "[Space]Play  [/]Search  [2]Files  [3]SC  [4]Spotify  Drop files/folders",
                     5.0,
                 );
             }

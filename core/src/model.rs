@@ -1,3 +1,4 @@
+use crate::catalog::{CatalogItem, Provider};
 use crate::soundcloud::ScTrack;
 use crate::tools;
 use std::cmp::Ordering;
@@ -34,11 +35,12 @@ impl RepeatMode {
     }
 }
 
-/// Source context for the next prefetched SoundCloud track.
+/// Source context for the next prefetched remote track.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum NextCtx {
     Queue,
     Sc,
+    Spotify,
 }
 
 pub enum PrefetchState {
@@ -48,6 +50,7 @@ pub enum PrefetchState {
         ctx: NextCtx,
         next_idx: usize,
         orig_url: String,
+        source: TrackSource,
         rx: Receiver<Option<String>>,
     },
     Ready {
@@ -68,6 +71,11 @@ pub enum PrefetchState {
 pub enum TrackSource {
     Local(PathBuf),
     Url(String),
+    /// Spotify track matched on demand through yt-dlp.
+    MatchedStream {
+        query: String,
+        origin_url: String,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -115,15 +123,70 @@ impl Track {
         }
     }
 
+    pub fn from_catalog(item: CatalogItem) -> Self {
+        let artist = if item.subtitle.trim().is_empty() {
+            None
+        } else {
+            Some(item.subtitle.clone())
+        };
+        let source = match item.provider {
+            Provider::SoundCloud => TrackSource::Url(item.url.clone()),
+            Provider::Spotify => {
+                let query = item.match_query.clone().unwrap_or_else(|| {
+                    format!("{} - {} audio", item.subtitle.trim(), item.title.trim())
+                });
+                TrackSource::MatchedStream {
+                    query,
+                    origin_url: item.url.clone(),
+                }
+            }
+        };
+        let title = item.title;
+        Self {
+            title,
+            artist,
+            source,
+            duration: item.duration,
+            thumbnail: item.thumbnail,
+        }
+    }
+
     pub fn target(&self) -> String {
         match &self.source {
             TrackSource::Local(p) => p.to_string_lossy().into_owned(),
             TrackSource::Url(u) => u.clone(),
+            TrackSource::MatchedStream { query, .. } => {
+                format!("ytdl://ytsearch1:{}", query.trim())
+            }
+        }
+    }
+
+    pub fn identity_key(&self) -> String {
+        match &self.source {
+            TrackSource::Local(p) => p.to_string_lossy().into_owned(),
+            TrackSource::Url(u) => u.clone(),
+            TrackSource::MatchedStream { origin_url, .. } => origin_url.clone(),
         }
     }
 
     pub fn is_url(&self) -> bool {
         matches!(self.source, TrackSource::Url(_))
+    }
+
+    pub fn is_streamable_remote(&self) -> bool {
+        matches!(
+            self.source,
+            TrackSource::Url(_) | TrackSource::MatchedStream { .. }
+        )
+    }
+
+    pub fn provider_tag(&self) -> Option<&'static str> {
+        match &self.source {
+            TrackSource::Url(u) if u.contains("spotify.com") => Some("SP"),
+            TrackSource::Url(_) => Some("SC"),
+            TrackSource::MatchedStream { .. } => Some("SP"),
+            TrackSource::Local(_) => None,
+        }
     }
 
     pub fn display_name(&self) -> String {

@@ -1,6 +1,6 @@
 use serde_json::Value;
 use std::collections::HashMap;
-use std::io::ErrorKind;
+use std::io::{BufRead, BufReader, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -8,6 +8,9 @@ use std::sync::mpsc::{self, Sender};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
+
+use crate::catalog::{CatalogEvent, CatalogItem, CatalogKind, PageCursor, Provider};
+use crate::model::TrackSource;
 
 const CURL_UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36";
 
@@ -547,6 +550,60 @@ pub fn spawn_resolve_stream_url(
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let res = resolve_stream_url(&url, cookies_browser.as_deref());
+        let _ = tx.send(res);
+    });
+    rx
+}
+
+fn resolve_matched_stream_ytdlp(query: &str, cookies_browser: Option<&str>) -> Option<String> {
+    let mut cmd = crate::tools::tool_command("yt-dlp");
+    cmd.args([
+        "-g",
+        "-f",
+        "bestaudio/best",
+        "--no-playlist",
+        "--no-warnings",
+        "--quiet",
+    ]);
+    if let Some(browser) = cookies_browser {
+        cmd.args(["--cookies-from-browser", browser]);
+    }
+    cmd.arg(format!("ytsearch1:{}", query.trim()))
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(Stdio::piped());
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with("http"))
+        .map(str::to_string)
+}
+
+/// Resolve a playable direct URL for any supported remote track source.
+pub fn resolve_track_stream_url(
+    source: &TrackSource,
+    cookies_browser: Option<&str>,
+) -> Option<String> {
+    match source {
+        TrackSource::Url(url) => resolve_stream_url(url, cookies_browser),
+        TrackSource::MatchedStream { query, .. } => {
+            resolve_matched_stream_ytdlp(query, cookies_browser)
+        }
+        TrackSource::Local(_) => None,
+    }
+}
+
+pub fn spawn_resolve_track_stream_url(
+    source: TrackSource,
+    cookies_browser: Option<String>,
+) -> mpsc::Receiver<Option<String>> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let res = resolve_track_stream_url(&source, cookies_browser.as_deref());
         let _ = tx.send(res);
     });
     rx
@@ -1225,6 +1282,7 @@ fn build_dl_cmd(
     out_dir: &Path,
     cookies_browser: Option<&str>,
     allow_playlist: bool,
+    out_stem: Option<&str>,
 ) -> Command {
     let mut cmd = crate::tools::tool_command("yt-dlp");
     cmd.args(["-f", "bestaudio/best", "-x", "--audio-format", "m4a"]);
@@ -1238,7 +1296,11 @@ fn build_dl_cmd(
         cmd.args(["--cookies-from-browser", browser]);
     }
     cmd.arg("-o");
-    cmd.arg(out_dir.join("%(uploader)s - %(title)s.%(ext)s"));
+    if let Some(stem) = out_stem {
+        cmd.arg(out_dir.join(format!("{stem}.%(ext)s")));
+    } else {
+        cmd.arg(out_dir.join("%(uploader)s - %(title)s.%(ext)s"));
+    }
     cmd.arg(url);
     cmd
 }
@@ -1251,9 +1313,66 @@ pub fn spawn_download(
     allow_playlist: bool,
     tx: Sender<Result<String, String>>,
 ) {
+    spawn_download_impl(
+        url,
+        label,
+        out_dir,
+        cookies_browser,
+        allow_playlist,
+        None,
+        tx,
+    );
+}
+
+/// Download with an explicit filename stem (used for Spotify match queries).
+pub fn spawn_download_as(
+    url: String,
+    label: String,
+    out_stem: String,
+    out_dir: PathBuf,
+    cookies_browser: Option<String>,
+    tx: Sender<Result<String, String>>,
+) {
+    spawn_download_impl(
+        url,
+        label,
+        out_dir,
+        cookies_browser,
+        false,
+        Some(out_stem),
+        tx,
+    );
+}
+
+fn spawn_download_impl(
+    url: String,
+    label: String,
+    out_dir: PathBuf,
+    cookies_browser: Option<String>,
+    allow_playlist: bool,
+    out_stem: Option<String>,
+    tx: Sender<Result<String, String>>,
+) {
     thread::spawn(move || {
         let _ = std::fs::create_dir_all(&out_dir);
-        let mut cmd = build_dl_cmd(&url, &out_dir, cookies_browser.as_deref(), allow_playlist);
+        let clean = out_stem.map(|stem| {
+            stem.chars()
+                .map(|c| {
+                    if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                        '_'
+                    } else {
+                        c
+                    }
+                })
+                .collect::<String>()
+        });
+        let mut cmd = build_dl_cmd(
+            &url,
+            &out_dir,
+            cookies_browser.as_deref(),
+            allow_playlist,
+            clean.as_deref(),
+        );
         cmd.args(["--no-warnings", "--quiet"])
             .stdin(Stdio::null())
             .stdout(Stdio::null());
@@ -1279,7 +1398,7 @@ pub fn download_cli(
     cookies_browser: Option<&str>,
 ) -> Result<(), String> {
     let _ = std::fs::create_dir_all(out_dir);
-    let mut cmd = build_dl_cmd(url, out_dir, cookies_browser, true);
+    let mut cmd = build_dl_cmd(url, out_dir, cookies_browser, true, None);
     let status = cmd
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
@@ -1297,4 +1416,751 @@ pub fn download_cli(
     } else {
         Err("yt-dlp download exited with an error".to_string())
     }
+}
+
+// ---------------------------------------------------------------------------
+// Catalog browsing (streaming + lazy pagination)
+// ---------------------------------------------------------------------------
+
+fn fetch_api_json_url(url: &str) -> Option<Value> {
+    let bytes = curl_stdout(&["-sfL", "--max-time", "12", "-A", CURL_UA, url])?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn ensure_client_id(url: &str, client_id: &str) -> String {
+    let (base, query) = url.split_once('?').unwrap_or((url, ""));
+    let kept: Vec<&str> = query
+        .split('&')
+        .filter(|part| !part.is_empty() && !part.starts_with("client_id="))
+        .collect();
+    let mut out = base.to_string();
+    if !kept.is_empty() {
+        out.push('?');
+        out.push_str(&kept.join("&"));
+    }
+    out.push(if out.contains('?') { '&' } else { '?' });
+    out.push_str("client_id=");
+    out.push_str(client_id);
+    out
+}
+
+fn sc_catalog_track(val: &Value) -> Option<CatalogItem> {
+    if val.get("kind").and_then(Value::as_str) != Some("track") {
+        return None;
+    }
+    let id = value_id(val)?;
+    let title = val
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let url = val
+        .get("permalink_url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| s.starts_with("http"))?
+        .to_string();
+    let artist = val
+        .get("user")
+        .and_then(|u| u.get("username"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("SoundCloud")
+        .to_string();
+    let duration = val
+        .get("duration")
+        .and_then(Value::as_f64)
+        .filter(|d| *d > 0.0)
+        .map(|d| d / 1000.0);
+    let thumbnail = val
+        .get("artwork_url")
+        .and_then(Value::as_str)
+        .filter(|s| s.starts_with("http"))
+        .or_else(|| {
+            val.get("user")
+                .and_then(|u| u.get("avatar_url"))
+                .and_then(Value::as_str)
+                .filter(|s| s.starts_with("http"))
+        })
+        .map(upgrade_artwork_url);
+    Some(CatalogItem {
+        provider: Provider::SoundCloud,
+        kind: CatalogKind::Track,
+        id,
+        title,
+        subtitle: artist,
+        duration,
+        item_count: None,
+        followers: None,
+        url,
+        thumbnail,
+        match_query: None,
+    })
+}
+
+fn sc_catalog_playlist(val: &Value) -> Option<CatalogItem> {
+    if val.get("kind").and_then(Value::as_str) != Some("playlist") {
+        return None;
+    }
+    let id = value_id(val)?;
+    let title = val
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let url = val
+        .get("permalink_url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| s.starts_with("http"))?
+        .to_string();
+    let count = val
+        .get("track_count")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+        .or_else(|| val.get("tracks").and_then(Value::as_array).map(Vec::len))?;
+    if count == 0 {
+        return None;
+    }
+    let artist = val
+        .get("user")
+        .and_then(|u| u.get("username"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("SoundCloud")
+        .to_string();
+    let mut thumb = val
+        .get("artwork_url")
+        .and_then(Value::as_str)
+        .filter(|s| s.starts_with("http"));
+    if thumb.is_none() {
+        thumb = val
+            .get("tracks")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(|t| t.get("artwork_url"))
+            .and_then(Value::as_str)
+            .filter(|s| s.starts_with("http"));
+    }
+    let thumbnail = thumb.map(upgrade_artwork_url);
+    let kind = if val
+        .get("is_album")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        CatalogKind::Album
+    } else {
+        CatalogKind::Playlist
+    };
+    Some(CatalogItem {
+        provider: Provider::SoundCloud,
+        kind,
+        id,
+        title,
+        subtitle: artist,
+        duration: None,
+        item_count: Some(count),
+        followers: None,
+        url,
+        thumbnail,
+        match_query: None,
+    })
+}
+
+fn sc_catalog_user(val: &Value) -> Option<CatalogItem> {
+    if val.get("kind").and_then(Value::as_str) != Some("user") {
+        return None;
+    }
+    let id = value_id(val)?;
+    let username = val
+        .get("username")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let track_count = val
+        .get("track_count")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+        .unwrap_or(0);
+    if track_count == 0 {
+        return None;
+    }
+    let followers = val
+        .get("followers_count")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let url = val
+        .get("permalink_url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| s.starts_with("http"))?
+        .to_string();
+    let thumbnail = val
+        .get("avatar_url")
+        .and_then(Value::as_str)
+        .filter(|s| s.starts_with("http"))
+        .map(upgrade_artwork_url);
+    Some(CatalogItem {
+        provider: Provider::SoundCloud,
+        kind: CatalogKind::Artist,
+        id,
+        title: username,
+        subtitle: format!(
+            "{} followers · {} tracks",
+            crate::catalog::compact_number(followers),
+            track_count
+        ),
+        duration: None,
+        item_count: Some(track_count),
+        followers: Some(followers),
+        url,
+        thumbnail,
+        match_query: None,
+    })
+}
+
+fn sc_catalog_from_meta(id: &str, meta: &ScApiMeta) -> Option<CatalogItem> {
+    let title = meta.title.clone()?;
+    let url = meta.permalink.clone()?;
+    Some(CatalogItem {
+        provider: Provider::SoundCloud,
+        kind: CatalogKind::Track,
+        id: id.to_string(),
+        title,
+        subtitle: meta
+            .artist
+            .clone()
+            .unwrap_or_else(|| "SoundCloud".to_string()),
+        duration: meta.duration,
+        item_count: None,
+        followers: None,
+        url,
+        thumbnail: meta.thumbnail.clone(),
+        match_query: None,
+    })
+}
+
+fn sc_catalog_from_ytdlp(val: &Value) -> Option<CatalogItem> {
+    let title = val
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let url = val
+        .get("webpage_url")
+        .and_then(Value::as_str)
+        .filter(|s| s.starts_with("http"))
+        .or_else(|| {
+            val.get("permalink_url")
+                .and_then(Value::as_str)
+                .filter(|s| s.starts_with("http"))
+        })
+        .or_else(|| {
+            val.get("url")
+                .and_then(Value::as_str)
+                .filter(|s| s.starts_with("http") && !s.contains("api.soundcloud.com"))
+        })?
+        .to_string();
+    let title = title.unwrap_or_else(|| title_from_track_url(&url));
+    let artist = val
+        .get("uploader")
+        .and_then(Value::as_str)
+        .or_else(|| val.get("channel").and_then(Value::as_str))
+        .or_else(|| val.get("creator").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| artist_from_track_url(&url));
+    let id = value_id(val).unwrap_or_else(|| url.clone());
+    Some(CatalogItem {
+        provider: Provider::SoundCloud,
+        kind: CatalogKind::Track,
+        id,
+        title,
+        subtitle: artist,
+        duration: val.get("duration").and_then(Value::as_f64),
+        item_count: None,
+        followers: None,
+        url,
+        thumbnail: pick_thumbnail(val),
+        match_query: None,
+    })
+}
+
+fn sc_ytdlp_stream(tx: &Sender<CatalogEvent>, target: &str, limit: usize, cookies: Option<&str>) {
+    let mut cmd = crate::tools::tool_command("yt-dlp");
+    cmd.args(["--flat-playlist", "--dump-json", "--no-warnings", "--quiet"]);
+    if let Some(browser) = cookies {
+        cmd.args(["--cookies-from-browser", browser]);
+    }
+    if is_soundcloud_url(target) {
+        let url = if target.starts_with("http") {
+            target.to_string()
+        } else {
+            format!("https://{target}")
+        };
+        cmd.arg(url);
+    } else {
+        cmd.arg(format!("scsearch{}:{}", limit.clamp(1, 30), target.trim()));
+    }
+    cmd.stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(Stdio::piped());
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            let msg = if e.kind() == ErrorKind::NotFound {
+                "yt-dlp not found! Install it: sudo pacman -S yt-dlp".to_string()
+            } else {
+                format!("Failed to run yt-dlp: {e}")
+            };
+            let _ = tx.send(CatalogEvent::Error(msg));
+            return;
+        }
+    };
+    let Some(stdout) = child.stdout.take() else {
+        let _ = tx.send(CatalogEvent::Error("yt-dlp produced no output".to_string()));
+        return;
+    };
+    let reader = BufReader::new(stdout);
+    let mut any = false;
+    for line in reader.lines() {
+        let Ok(line) = line else { break };
+        let Ok(val) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if let Some(item) = sc_catalog_from_ytdlp(&val) {
+            any = true;
+            if tx.send(CatalogEvent::Item(item)).is_err() {
+                break;
+            }
+        }
+    }
+    let _ = child.wait();
+    if !any {
+        let _ = tx.send(CatalogEvent::Error(
+            "SoundCloud returned no results".to_string(),
+        ));
+        return;
+    }
+    let _ = tx.send(CatalogEvent::PageDone { next: None });
+}
+
+fn sc_search_worker(
+    tx: Sender<CatalogEvent>,
+    query: String,
+    page_size: usize,
+    cookies: Option<String>,
+) {
+    let Some(cid) = soundcloud_client_id(false).or_else(|| soundcloud_client_id(true)) else {
+        sc_ytdlp_stream(&tx, &query, page_size, cookies.as_deref());
+        return;
+    };
+    let limit = page_size.clamp(1, 20);
+    let pl_limit = limit.min(6).max(4);
+    let (users_sent, playlists_sent, tracks_result) = thread::scope(|scope| {
+        let tx_u = tx.clone();
+        let tx_p = tx.clone();
+        let tx_t = tx.clone();
+        let q_u = query.clone();
+        let q_p = query.clone();
+        let q_t = query.clone();
+        let cid_u = cid.clone();
+        let cid_p = cid.clone();
+        let cid_t = cid.clone();
+        let h_users = scope.spawn(move || {
+            let Some(json) = fetch_api_search_json(
+                "https://api-v2.soundcloud.com/search/users",
+                &q_u,
+                4,
+                &cid_u,
+            ) else {
+                return false;
+            };
+            let mut users: Vec<CatalogItem> = json
+                .get("collection")
+                .and_then(Value::as_array)
+                .map(|arr| arr.iter().filter_map(sc_catalog_user).collect())
+                .unwrap_or_default();
+            users.sort_by(|a, b| b.followers.cmp(&a.followers));
+            let mut sent = false;
+            for item in users.into_iter().take(3) {
+                sent = true;
+                if tx_u.send(CatalogEvent::Item(item)).is_err() {
+                    break;
+                }
+            }
+            sent
+        });
+        let h_playlists = scope.spawn(move || {
+            let json = fetch_api_search_json(
+                "https://api-v2.soundcloud.com/search/playlists",
+                &q_p,
+                pl_limit,
+                &cid_p,
+            )
+            .or_else(|| {
+                fetch_api_search_json(
+                    "https://api-v2.soundcloud.com/search/playlists_without_albums",
+                    &q_p,
+                    pl_limit,
+                    &cid_p,
+                )
+            });
+            let Some(json) = json else { return false };
+            let items: Vec<CatalogItem> = json
+                .get("collection")
+                .and_then(Value::as_array)
+                .map(|arr| arr.iter().filter_map(sc_catalog_playlist).collect())
+                .unwrap_or_default();
+            let mut sent = false;
+            for item in items.into_iter().take(3) {
+                sent = true;
+                if tx_p.send(CatalogEvent::Item(item)).is_err() {
+                    break;
+                }
+            }
+            sent
+        });
+        let h_tracks = scope.spawn(move || {
+            let Some(json) = fetch_api_search_json(
+                "https://api-v2.soundcloud.com/search/tracks",
+                &q_t,
+                limit,
+                &cid_t,
+            ) else {
+                return (false, None);
+            };
+            let mut sent = false;
+            if let Some(arr) = json.get("collection").and_then(Value::as_array) {
+                for item in arr.iter().filter_map(sc_catalog_track) {
+                    sent = true;
+                    if tx_t.send(CatalogEvent::Item(item)).is_err() {
+                        break;
+                    }
+                }
+            }
+            let next = json
+                .get("next_href")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(|s| PageCursor::SoundCloudHref(s.to_string()));
+            (sent, next)
+        });
+        (
+            h_users.join().unwrap_or(false),
+            h_playlists.join().unwrap_or(false),
+            h_tracks.join().unwrap_or((false, None)),
+        )
+    });
+    let (tracks_sent, next) = tracks_result;
+    if !users_sent && !playlists_sent && !tracks_sent {
+        sc_ytdlp_stream(&tx, &query, page_size, cookies.as_deref());
+        return;
+    }
+    let _ = tx.send(CatalogEvent::PageDone { next });
+}
+
+fn sc_user_first(tx: Sender<CatalogEvent>, user_id: String) {
+    let Some(cid) = soundcloud_client_id(false).or_else(|| soundcloud_client_id(true)) else {
+        let _ = tx.send(CatalogEvent::Error(
+            "SoundCloud API unavailable (client_id)".to_string(),
+        ));
+        return;
+    };
+    let mut any = false;
+    let playlists_url =
+        format!("https://api-v2.soundcloud.com/users/{user_id}/playlists?limit=6&client_id={cid}");
+    if let Some(json) = fetch_api_json_url(&playlists_url) {
+        if let Some(arr) = json.get("collection").and_then(Value::as_array) {
+            for item in arr.iter().filter_map(sc_catalog_playlist) {
+                any = true;
+                if tx.send(CatalogEvent::Item(item)).is_err() {
+                    return;
+                }
+            }
+        }
+    }
+    let tracks_url =
+        format!("https://api-v2.soundcloud.com/users/{user_id}/tracks?limit=15&client_id={cid}");
+    let mut next = None;
+    if let Some(json) = fetch_api_json_url(&tracks_url) {
+        if let Some(arr) = json.get("collection").and_then(Value::as_array) {
+            for item in arr.iter().filter_map(sc_catalog_track) {
+                any = true;
+                if tx.send(CatalogEvent::Item(item)).is_err() {
+                    return;
+                }
+            }
+        }
+        next = json
+            .get("next_href")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(|s| PageCursor::SoundCloudHref(s.to_string()));
+    }
+    if !any {
+        let _ = tx.send(CatalogEvent::Error(
+            "No playlists or tracks found for this account".to_string(),
+        ));
+        return;
+    }
+    let _ = tx.send(CatalogEvent::PageDone { next });
+}
+
+fn sc_playlist_worker(tx: Sender<CatalogEvent>, url: String, cookies: Option<String>) {
+    let normalized = normalize_soundcloud_url(&url);
+    let mut val: Option<Value> = None;
+    if let Some(cid) = soundcloud_client_id(false).or_else(|| soundcloud_client_id(true)) {
+        let cid_arg = format!("client_id={cid}");
+        let url_arg = format!("url={normalized}");
+        if let Some(bytes) = curl_stdout(&[
+            "-sfL",
+            "--max-time",
+            "12",
+            "-A",
+            CURL_UA,
+            "--get",
+            "--data-urlencode",
+            &url_arg,
+            "--data-urlencode",
+            &cid_arg,
+            "https://api-v2.soundcloud.com/resolve",
+        ]) {
+            val = serde_json::from_slice(&bytes).ok();
+        }
+    }
+    let Some(val) = val else {
+        sc_ytdlp_stream(&tx, &normalized, 500, cookies.as_deref());
+        return;
+    };
+    match val.get("kind").and_then(Value::as_str).unwrap_or("") {
+        "track" => {
+            if let Some(item) = sc_catalog_track(&val) {
+                let _ = tx.send(CatalogEvent::Item(item));
+                let _ = tx.send(CatalogEvent::PageDone { next: None });
+            } else {
+                sc_ytdlp_stream(&tx, &normalized, 1, cookies.as_deref());
+            }
+        }
+        "user" => {
+            if let Some(id) = value_id(&val) {
+                sc_user_first(tx, id);
+            } else {
+                let _ = tx.send(CatalogEvent::Error(
+                    "Could not read SoundCloud account id".to_string(),
+                ));
+            }
+        }
+        "playlist" => {
+            let Some(raw_tracks) = val.get("tracks").and_then(Value::as_array) else {
+                sc_ytdlp_stream(&tx, &normalized, 500, cookies.as_deref());
+                return;
+            };
+            let mut any = false;
+            let mut missing: Vec<String> = Vec::new();
+            for raw in raw_tracks {
+                if let Some(item) = sc_catalog_track(raw) {
+                    any = true;
+                    if tx.send(CatalogEvent::Item(item)).is_err() {
+                        return;
+                    }
+                    continue;
+                }
+                if let Some(id) = value_id(raw) {
+                    if !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) {
+                        missing.push(id);
+                    }
+                }
+            }
+            let mut next = None;
+            if !missing.is_empty() {
+                let cid = soundcloud_client_id(false).or_else(|| soundcloud_client_id(true));
+                if let Some(cid) = cid {
+                    let chunk: Vec<String> = missing.iter().take(15).cloned().collect();
+                    if let Some(meta) = fetch_api_tracks_meta(&chunk, &cid) {
+                        for id in &chunk {
+                            if let Some(m) = meta.get(id) {
+                                if let Some(item) = sc_catalog_from_meta(id, m) {
+                                    any = true;
+                                    if tx.send(CatalogEvent::Item(item)).is_err() {
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let remaining: Vec<String> = missing.into_iter().skip(15).collect();
+                    if !remaining.is_empty() {
+                        next = Some(PageCursor::SoundCloudPlaylistIds {
+                            remaining_ids: remaining,
+                        });
+                    }
+                }
+            }
+            if !any && next.is_none() {
+                sc_ytdlp_stream(&tx, &normalized, 500, cookies.as_deref());
+                return;
+            }
+            let _ = tx.send(CatalogEvent::PageDone { next });
+        }
+        _ => sc_ytdlp_stream(&tx, &normalized, 500, cookies.as_deref()),
+    }
+}
+
+fn sc_page_worker(tx: Sender<CatalogEvent>, cursor: PageCursor, _cookies: Option<String>) {
+    match cursor {
+        PageCursor::SoundCloudHref(href) => {
+            let Some(cid) = soundcloud_client_id(false).or_else(|| soundcloud_client_id(true))
+            else {
+                let _ = tx.send(CatalogEvent::Error(
+                    "SoundCloud API unavailable (client_id)".to_string(),
+                ));
+                return;
+            };
+            let url = ensure_client_id(&href, &cid);
+            let Some(json) = fetch_api_json_url(&url) else {
+                let _ = tx.send(CatalogEvent::Error(
+                    "Failed to load the next SoundCloud page".to_string(),
+                ));
+                return;
+            };
+            let mut any = false;
+            if let Some(arr) = json.get("collection").and_then(Value::as_array) {
+                for item in arr
+                    .iter()
+                    .filter_map(sc_catalog_track)
+                    .chain(arr.iter().filter_map(sc_catalog_playlist))
+                {
+                    any = true;
+                    if tx.send(CatalogEvent::Item(item)).is_err() {
+                        return;
+                    }
+                }
+            }
+            if !any {
+                let _ = tx.send(CatalogEvent::Error(
+                    "SoundCloud returned an empty page".to_string(),
+                ));
+                return;
+            }
+            let next = json
+                .get("next_href")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(|s| PageCursor::SoundCloudHref(s.to_string()));
+            let _ = tx.send(CatalogEvent::PageDone { next });
+        }
+        PageCursor::SoundCloudPlaylistIds { remaining_ids } => {
+            let Some(cid) = soundcloud_client_id(false).or_else(|| soundcloud_client_id(true))
+            else {
+                let _ = tx.send(CatalogEvent::Error(
+                    "SoundCloud API unavailable (client_id)".to_string(),
+                ));
+                return;
+            };
+            let chunk: Vec<String> = remaining_ids.iter().take(15).cloned().collect();
+            let mut any = false;
+            if let Some(meta) = fetch_api_tracks_meta(&chunk, &cid) {
+                for id in &chunk {
+                    if let Some(m) = meta.get(id) {
+                        if let Some(item) = sc_catalog_from_meta(id, m) {
+                            any = true;
+                            if tx.send(CatalogEvent::Item(item)).is_err() {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+            if !any {
+                let _ = tx.send(CatalogEvent::Error(
+                    "Failed to load more playlist tracks".to_string(),
+                ));
+                return;
+            }
+            let rest: Vec<String> = remaining_ids.into_iter().skip(15).collect();
+            let next = if rest.is_empty() {
+                None
+            } else {
+                Some(PageCursor::SoundCloudPlaylistIds {
+                    remaining_ids: rest,
+                })
+            };
+            let _ = tx.send(CatalogEvent::PageDone { next });
+        }
+        PageCursor::SpotifyOffset { .. } => {
+            let _ = tx.send(CatalogEvent::Error(
+                "Wrong cursor provider for SoundCloud".to_string(),
+            ));
+        }
+    }
+}
+
+pub fn spawn_sc_search_stream(
+    query: String,
+    page_size: usize,
+    cursor: Option<PageCursor>,
+    cookies_browser: Option<String>,
+) -> mpsc::Receiver<CatalogEvent> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        if let Some(cursor) = cursor {
+            sc_page_worker(tx, cursor, cookies_browser);
+            return;
+        }
+        let q = query.trim().to_string();
+        if q.is_empty() {
+            let _ = tx.send(CatalogEvent::Error("Empty search query".to_string()));
+            return;
+        }
+        if is_soundcloud_url(&q) {
+            sc_playlist_worker(tx, q, cookies_browser);
+        } else {
+            sc_search_worker(tx, q, page_size, cookies_browser);
+        }
+    });
+    rx
+}
+
+pub fn spawn_sc_user_stream(
+    user_id: String,
+    cursor: Option<PageCursor>,
+) -> mpsc::Receiver<CatalogEvent> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        if let Some(cursor) = cursor {
+            sc_page_worker(tx, cursor, None);
+        } else {
+            sc_user_first(tx, user_id);
+        }
+    });
+    rx
+}
+
+pub fn spawn_sc_playlist_stream(
+    url: String,
+    cursor: Option<PageCursor>,
+) -> mpsc::Receiver<CatalogEvent> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        if let Some(cursor) = cursor {
+            sc_page_worker(tx, cursor, None);
+        } else {
+            sc_playlist_worker(tx, url, None);
+        }
+    });
+    rx
+}
+
+pub fn spawn_sc_page_stream(cursor: PageCursor) -> mpsc::Receiver<CatalogEvent> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || sc_page_worker(tx, cursor, None));
+    rx
 }

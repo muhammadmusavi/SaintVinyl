@@ -60,6 +60,34 @@ pub fn no_window(cmd: &mut Command) {
     }
 }
 
+/// Base configuration directory for vinyl (Spotify credentials, etc.).
+pub fn config_dir() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            if !appdata.trim().is_empty() {
+                return PathBuf::from(appdata).join("vinyl");
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+            if !xdg.trim().is_empty() {
+                return PathBuf::from(xdg).join("vinyl");
+            }
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            if !home.trim().is_empty() {
+                return PathBuf::from(home).join(".config").join("vinyl");
+            }
+        }
+    }
+    dirs::config_dir()
+        .map(|d| d.join("vinyl"))
+        .unwrap_or_else(|| PathBuf::from(".").join(".vinyl"))
+}
+
 /// Base cache directory for vinyl (IRs, cover cache, acoustic profiles).
 pub fn cache_dir() -> PathBuf {
     if let Some(dir) = dirs::cache_dir() {
