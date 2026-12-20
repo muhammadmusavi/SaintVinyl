@@ -1125,11 +1125,7 @@ fn yt_item_from_ytdlp(val: &Value) -> Option<CatalogItem> {
     })
 }
 
-fn yt_dlp_stream(
-    tx: &Sender<CatalogEvent>,
-    target: &str,
-    limit: usize,
-) -> Result<bool, String> {
+fn yt_dlp_stream(tx: &Sender<CatalogEvent>, target: &str, limit: usize) -> Result<bool, String> {
     let mut cmd = tools::tool_command("yt-dlp");
     cmd.args([
         "--flat-playlist",
