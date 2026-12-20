@@ -21,7 +21,7 @@ use vinyl_core::visual::{
     PANEL_BG, ROW_SEL_BG, TEXT_DIM, TEXT_MAIN, THEMES, W,
 };
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Tab {
     Queue,
     Files,
@@ -154,6 +154,9 @@ fn configure_style(ctx: &egui::Context, accent: [u8; 3]) {
     visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, col(accent));
     visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, col(TEXT_MAIN));
     ctx.set_visuals(visuals);
+    ctx.style_mut(|s| {
+        s.spacing.button_padding = egui::vec2(6.0, 2.0);
+    });
 }
 
 fn paint_row(
@@ -166,11 +169,11 @@ fn paint_row(
     let desired = egui::vec2(ui.available_width(), 23.0);
     let (rect, response) = ui.allocate_exact_size(desired, egui::Sense::click());
     if bg != Color32::TRANSPARENT {
-        ui.painter().rect_filled(rect, 3.0, bg);
+        ui.painter().rect_filled(rect, 0.0, bg);
     }
     if response.hovered() && bg == Color32::TRANSPARENT {
         ui.painter()
-            .rect_filled(rect, 3.0, Color32::from_rgb(18, 18, 24));
+            .rect_filled(rect, 0.0, Color32::from_rgb(18, 18, 24));
     }
     let galley = ui
         .painter()
@@ -192,17 +195,17 @@ fn flat_button(
     border: Color32,
 ) -> egui::Response {
     let fill = if active {
-        with_alpha(accent, 36)
+        with_alpha(accent, 28)
     } else {
         col(ROW_SEL_BG)
     };
     let stroke = if active { accent } else { border };
     ui.add(
-        egui::Button::new(RichText::new(label).monospace().size(12.0).color(fg))
+        egui::Button::new(RichText::new(label).monospace().size(11.0).color(fg))
             .fill(fill)
-            .stroke(Stroke::new(1.0_f32, stroke))
-            .rounding(4.0)
-            .min_size(egui::vec2(0.0, 24.0)),
+            .stroke(Stroke::new(0.75_f32, stroke))
+            .rounding(0.0)
+            .min_size(egui::vec2(0.0, 21.0)),
     )
 }
 
@@ -214,16 +217,16 @@ fn tab_button(
     border: Color32,
 ) -> egui::Response {
     let (fill, fg, stroke) = if active {
-        (accent, Color32::BLACK, accent)
+        (with_alpha(accent, 36), accent, accent)
     } else {
         (col(PANEL_BG), col(TEXT_DIM), border)
     };
     ui.add(
-        egui::Button::new(RichText::new(label).monospace().size(13.0).color(fg))
+        egui::Button::new(RichText::new(label).monospace().size(12.0).color(fg))
             .fill(fill)
-            .stroke(Stroke::new(1.0_f32, stroke))
-            .rounding(4.0)
-            .min_size(egui::vec2(0.0, 26.0)),
+            .stroke(Stroke::new(0.75_f32, stroke))
+            .rounding(0.0)
+            .min_size(egui::vec2(0.0, 23.0)),
     )
 }
 
@@ -246,6 +249,7 @@ struct SaintVinylApp {
     consecutive_errors: usize,
     seed: u64,
     track_serial: u64,
+    scroll_cursor_into_view: bool,
 
     browse_dir: PathBuf,
     browse_entries: Vec<DirEntry>,
@@ -314,16 +318,17 @@ impl SaintVinylApp {
             cover_tex: None,
             visual: StatNoiseRenderer::new(W, H),
             visual_tex: None,
-            show_vis: true,
+            show_vis: false,
             theme_override: None,
             queue: Vec::new(),
             current_idx: None,
             queue_cursor: 0,
             repeat: RepeatMode::All,
-            shuffle: false,
+            shuffle: true,
             consecutive_errors: 0,
             seed,
             track_serial: 0,
+            scroll_cursor_into_view: false,
             browse_dir: default_dir,
             browse_entries: Vec::new(),
             browse_cursor: 0,
@@ -354,6 +359,7 @@ impl SaintVinylApp {
             sc_limit,
             running: true,
         };
+        app.visual.set_cover_expanded(!app.show_vis);
         app.refresh_browser();
         app
     }
@@ -1230,7 +1236,21 @@ impl SaintVinylApp {
         }
 
         let mut skip_eof = false;
-        let ready_auto = matches!(self.prefetch, PrefetchState::Ready { .. })
+        if had_error && snap.eof_count > 0 {
+            self.cancel_prefetch();
+            self.prefetch_fallback = None;
+            self.mpv.stop();
+            self.set_toast(
+                "✗ Playback failed — track unavailable or DRM-protected (n: next)",
+                4.2,
+            );
+            snap.eof_count = 0;
+            snap.idle = true;
+            snap.paused = true;
+            skip_eof = true;
+        }
+        let ready_auto = !skip_eof
+            && matches!(self.prefetch, PrefetchState::Ready { .. })
             && ((snap.playlist_count >= 2
                 && snap.playlist_pos >= 1
                 && (snap.eof_count > 0 || snap.playlist_pos == 1))
@@ -1343,6 +1363,7 @@ impl SaintVinylApp {
                 if len > 0 {
                     self.queue_cursor =
                         ((self.queue_cursor as i32 + delta).rem_euclid(len as i32)) as usize;
+                    self.scroll_cursor_into_view = true;
                 }
             }
             Tab::Files => {
@@ -1350,6 +1371,7 @@ impl SaintVinylApp {
                 if len > 0 {
                     self.browse_cursor =
                         ((self.browse_cursor as i32 + delta).rem_euclid(len as i32)) as usize;
+                    self.scroll_cursor_into_view = true;
                 }
             }
             Tab::SoundCloud => {
@@ -1357,6 +1379,7 @@ impl SaintVinylApp {
                 if len > 0 {
                     self.sc_cursor =
                         ((self.sc_cursor as i32 + delta).rem_euclid(len as i32)) as usize;
+                    self.scroll_cursor_into_view = true;
                 }
             }
         }
@@ -1473,6 +1496,7 @@ impl SaintVinylApp {
                 self.refresh_browser();
                 if let Some(pos) = self.browse_entries.iter().position(|e| e.path == prev) {
                     self.browse_cursor = pos;
+                    self.scroll_cursor_into_view = true;
                 }
             }
         }
@@ -2228,6 +2252,8 @@ impl SaintVinylApp {
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.set_min_height(ui.available_height());
+                let auto_scroll = self.scroll_cursor_into_view;
+                self.scroll_cursor_into_view = false;
 
                 ui.horizontal(|ui| {
                     let q_lbl = format!(" 1:Q ({}) ", self.queue.len());
@@ -2362,6 +2388,7 @@ impl SaintVinylApp {
 
                 let list_h = (ui.available_height() - 26.0).max(80.0);
                 egui::ScrollArea::vertical()
+                    .id_salt(("list", self.tab as u8))
                     .max_height(list_h)
                     .auto_shrink([false, false])
                     .show(ui, |ui| match self.tab {
@@ -2413,7 +2440,7 @@ impl SaintVinylApp {
                                     } else {
                                         Color32::TRANSPARENT
                                     };
-                                    let resp = paint_row(ui, &lbl, fg, bg, is_sel);
+                                    let resp = paint_row(ui, &lbl, fg, bg, is_sel && auto_scroll);
                                     if resp.clicked() {
                                         clicked = Some(idx);
                                     }
@@ -2455,7 +2482,7 @@ impl SaintVinylApp {
                                         Color32::TRANSPARENT
                                     };
                                     let lbl = format!("{pfx}{}", ent.label);
-                                    let resp = paint_row(ui, &lbl, fg, bg, is_sel);
+                                    let resp = paint_row(ui, &lbl, fg, bg, is_sel && auto_scroll);
                                     if resp.clicked() {
                                         clicked = Some(idx);
                                     }
@@ -2552,7 +2579,7 @@ impl SaintVinylApp {
                                     } else {
                                         Color32::TRANSPARENT
                                     };
-                                    let resp = paint_row(ui, &text, fg, bg, is_sel);
+                                    let resp = paint_row(ui, &text, fg, bg, is_sel && auto_scroll);
                                     if resp.clicked() {
                                         clicked = Some(idx);
                                     }
