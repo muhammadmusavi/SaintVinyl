@@ -39,17 +39,16 @@ use vinyl_core::model::{
 };
 use vinyl_core::mpv::{MpvBackend, MpvSnapshot};
 use vinyl_core::soundcloud::{
-    download_cli, is_soundcloud_url, search_sync, spawn_download, spawn_download_as,
-    spawn_resolve_track_stream_url, spawn_sc_page_stream, spawn_sc_playlist_stream,
-    spawn_sc_search_stream, spawn_sc_user_stream,
-};
-use vinyl_core::spotify::{
-    is_spotify_url, spawn_sp_artist_stream, spawn_sp_collection_stream, spawn_sp_page_stream,
-    spawn_sp_search_stream,
+    download_cli, is_soundcloud_url, search_sync, spawn_download, spawn_resolve_track_stream_url,
+    spawn_sc_page_stream, spawn_sc_playlist_stream, spawn_sc_search_stream, spawn_sc_user_stream,
 };
 use vinyl_core::visual::{
     pick_theme_for_key, AudioVisualState, Theme, BORDER_DIM, H, ROW_SEL_BG, TEXT_DIM, TEXT_MAIN,
     THEMES, W,
+};
+use vinyl_core::youtube::{
+    is_youtube_url, spawn_yt_artist_stream, spawn_yt_collection_stream, spawn_yt_page_stream,
+    spawn_yt_search_stream,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -57,7 +56,7 @@ enum Tab {
     Queue,
     Files,
     SoundCloud,
-    Spotify,
+    YouTube,
 }
 
 fn is_combining(ch: char) -> bool {
@@ -433,11 +432,12 @@ struct App {
     browse_scroll: usize,
 
     sc_tab: CatalogTabState,
-    sp_tab: CatalogTabState,
+    yt_tab: CatalogTabState,
     sc_typing: bool,
-    sp_typing: bool,
+    yt_typing: bool,
     sc_auto_play: bool,
     sc_load_all_to_queue: bool,
+    catalog_list_h: usize,
 
     prefetch: PrefetchState,
     prefetch_fallback: Option<(u64, String, Instant)>,
@@ -522,11 +522,12 @@ impl App {
             browse_scroll: 0,
 
             sc_tab: CatalogTabState::new(),
-            sp_tab: CatalogTabState::new(),
+            yt_tab: CatalogTabState::new(),
             sc_typing: false,
-            sp_typing: false,
+            yt_typing: false,
             sc_auto_play: cfg.sc_auto_play,
             sc_load_all_to_queue: false,
+            catalog_list_h: 10,
 
             prefetch: PrefetchState::Idle,
             prefetch_fallback: None,
@@ -558,10 +559,15 @@ impl App {
         app.refresh_browser();
 
         let mut first_sc_url: Option<String> = None;
+        let mut first_yt_url: Option<String> = None;
         let mut start_idx: usize = 0;
         let single_file_mode = cfg.targets.len() == 1;
         for t in cfg.targets {
-            if is_soundcloud_url(&t) {
+            if is_youtube_url(&t) {
+                if first_yt_url.is_none() {
+                    first_yt_url = Some(t);
+                }
+            } else if is_soundcloud_url(&t) {
                 if first_sc_url.is_none() {
                     first_sc_url = Some(t);
                 }
@@ -615,13 +621,18 @@ impl App {
             app.sc_tab.query = url.clone();
             app.sc_load_all_to_queue = true;
             app.trigger_sc_search(url);
+        } else if let Some(url) = first_yt_url {
+            app.tab = Tab::YouTube;
+            app.narrow_panel = true;
+            app.yt_tab.query = url.clone();
+            app.trigger_yt_search(url);
         } else if let Some(q) = cfg.sc_query {
             app.sc_tab.query = q.clone();
-            app.sp_tab.query = q.clone();
+            app.yt_tab.query = q.clone();
             app.narrow_panel = true;
-            if is_spotify_url(&q) {
-                app.tab = Tab::Spotify;
-                app.trigger_sp_search(q);
+            if is_youtube_url(&q) {
+                app.tab = Tab::YouTube;
+                app.trigger_yt_search(q);
             } else {
                 app.tab = Tab::SoundCloud;
                 app.trigger_sc_search(q);
@@ -644,8 +655,8 @@ impl App {
     fn active_next_ctx(&self) -> NextCtx {
         if self.tab == Tab::SoundCloud && !self.sc_tab.items.is_empty() {
             NextCtx::Sc
-        } else if self.tab == Tab::Spotify && !self.sp_tab.items.is_empty() {
-            NextCtx::Spotify
+        } else if self.tab == Tab::YouTube && !self.yt_tab.items.is_empty() {
+            NextCtx::Yt
         } else {
             NextCtx::Queue
         }
@@ -654,7 +665,7 @@ impl App {
     fn catalog_state(&self, ctx: NextCtx) -> Option<&CatalogTabState> {
         match ctx {
             NextCtx::Sc => Some(&self.sc_tab),
-            NextCtx::Spotify => Some(&self.sp_tab),
+            NextCtx::Yt => Some(&self.yt_tab),
             NextCtx::Queue => None,
         }
     }
@@ -668,7 +679,7 @@ impl App {
                 }
                 Some((tr.target(), tr.source.clone()))
             }
-            NextCtx::Sc | NextCtx::Spotify => {
+            NextCtx::Sc | NextCtx::Yt => {
                 let state = self.catalog_state(ctx)?;
                 let item = state.items.get(idx)?;
                 if !item.is_track() {
@@ -762,11 +773,11 @@ impl App {
             return None;
         }
         match self.active_next_ctx() {
-            NextCtx::Sc | NextCtx::Spotify => {
+            NextCtx::Sc | NextCtx::Yt => {
                 let ctx = self.active_next_ctx();
                 let state = match ctx {
                     NextCtx::Sc => &self.sc_tab,
-                    NextCtx::Spotify => &self.sp_tab,
+                    NextCtx::Yt => &self.yt_tab,
                     NextCtx::Queue => return None,
                 };
                 let len = state.items.len();
@@ -944,10 +955,10 @@ impl App {
                 }
                 (next_idx, self.queue[next_idx].title.clone())
             }
-            NextCtx::Sc | NextCtx::Spotify => {
+            NextCtx::Sc | NextCtx::Yt => {
                 let state = match ctx {
                     NextCtx::Sc => &self.sc_tab,
-                    NextCtx::Spotify => &self.sp_tab,
+                    NextCtx::Yt => &self.yt_tab,
                     NextCtx::Queue => return,
                 };
                 let Some(item) = state.items.get(next_idx).cloned() else {
@@ -961,7 +972,7 @@ impl App {
                 if ctx == NextCtx::Sc {
                     self.sc_tab.cursor = next_idx;
                 } else {
-                    self.sp_tab.cursor = next_idx;
+                    self.yt_tab.cursor = next_idx;
                 }
                 (qidx, self.queue[qidx].title.clone())
             }
@@ -1143,7 +1154,7 @@ impl App {
     fn play_catalog_index(&mut self, tab: Tab, idx: usize) {
         let state = match tab {
             Tab::SoundCloud => &self.sc_tab,
-            Tab::Spotify => &self.sp_tab,
+            Tab::YouTube => &self.yt_tab,
             _ => return,
         };
         if state.items.is_empty() {
@@ -1159,7 +1170,7 @@ impl App {
             if tab == Tab::SoundCloud {
                 self.sc_tab.cursor = i;
             } else {
-                self.sp_tab.cursor = i;
+                self.yt_tab.cursor = i;
             }
             self.play_index(qidx);
             self.narrow_panel = false;
@@ -1171,7 +1182,7 @@ impl App {
     fn open_catalog_item(&mut self, tab: Tab, idx: usize) {
         let item = match tab {
             Tab::SoundCloud => self.sc_tab.items.get(idx).cloned(),
-            Tab::Spotify => self.sp_tab.items.get(idx).cloned(),
+            Tab::YouTube => self.yt_tab.items.get(idx).cloned(),
             _ => None,
         };
         let Some(item) = item else {
@@ -1190,24 +1201,24 @@ impl App {
                 format!("Playlist: {}", item.title),
                 spawn_sc_playlist_stream(item.url.clone(), None),
             ),
-            (Tab::Spotify, Provider::Spotify, CatalogKind::Artist) => (
+            (Tab::YouTube, Provider::YouTube, CatalogKind::Artist) => (
                 format!("Artist: {}", item.title),
-                spawn_sp_artist_stream(item.id.clone(), None),
+                spawn_yt_artist_stream(item.id.clone(), None),
             ),
-            (Tab::Spotify, Provider::Spotify, CatalogKind::Album) => (
+            (Tab::YouTube, Provider::YouTube, CatalogKind::Album) => (
                 format!("Album: {}", item.title),
-                spawn_sp_collection_stream(CatalogKind::Album, item.id.clone(), None),
+                spawn_yt_collection_stream(CatalogKind::Album, item.id.clone(), None),
             ),
-            (Tab::Spotify, Provider::Spotify, _) => (
+            (Tab::YouTube, Provider::YouTube, _) => (
                 format!("Playlist: {}", item.title),
-                spawn_sp_collection_stream(CatalogKind::Playlist, item.id.clone(), None),
+                spawn_yt_collection_stream(CatalogKind::Playlist, item.id.clone(), None),
             ),
             _ => return,
         };
         let state = if tab == Tab::SoundCloud {
             &mut self.sc_tab
         } else {
-            &mut self.sp_tab
+            &mut self.yt_tab
         };
         state.push_history();
         state.begin_view(breadcrumb, rx);
@@ -1217,7 +1228,7 @@ impl App {
         let state = if tab == Tab::SoundCloud {
             &mut self.sc_tab
         } else {
-            &mut self.sp_tab
+            &mut self.yt_tab
         };
         if state.pop_history() {
             self.set_toast("← Back", 1.2);
@@ -1230,7 +1241,7 @@ impl App {
         let state = if tab == Tab::SoundCloud {
             &mut self.sc_tab
         } else {
-            &mut self.sp_tab
+            &mut self.yt_tab
         };
         if state.loading || state.loading_more {
             return;
@@ -1238,18 +1249,40 @@ impl App {
         let Some(cursor) = state.next_cursor.take() else {
             return;
         };
+        let cursor_backup = Some(cursor.clone());
         let rx = match tab {
             Tab::SoundCloud => spawn_sc_page_stream(cursor),
-            Tab::Spotify => spawn_sp_page_stream(cursor),
+            Tab::YouTube => spawn_yt_page_stream(cursor),
             _ => return,
         };
-        state.begin_more(rx);
+        state.begin_more(cursor_backup, rx);
     }
 
     fn maybe_load_more_catalog(&mut self, tab: Tab) {
+        let list_h = self.catalog_list_h.max(1);
         let should = match tab {
-            Tab::SoundCloud => self.sc_tab.should_load_more(4),
-            Tab::Spotify => self.sp_tab.should_load_more(4),
+            Tab::SoundCloud => {
+                let st = &self.sc_tab;
+                st.should_load_more(4)
+                    || (!st.loading
+                        && !st.loading_more
+                        && st.next_cursor.is_some()
+                        && !st.items.is_empty()
+                        && (st.cursor.saturating_add(4) >= st.items.len()
+                            || st.scroll.saturating_add(list_h).saturating_add(2)
+                                >= st.items.len()))
+            }
+            Tab::YouTube => {
+                let st = &self.yt_tab;
+                st.should_load_more(4)
+                    || (!st.loading
+                        && !st.loading_more
+                        && st.next_cursor.is_some()
+                        && !st.items.is_empty()
+                        && (st.cursor.saturating_add(4) >= st.items.len()
+                            || st.scroll.saturating_add(list_h).saturating_add(2)
+                                >= st.items.len()))
+            }
             _ => false,
         };
         if should {
@@ -1261,7 +1294,7 @@ impl App {
         let state = if tab == Tab::SoundCloud {
             &self.sc_tab
         } else {
-            &self.sp_tab
+            &self.yt_tab
         };
         state
             .items
@@ -1317,18 +1350,24 @@ impl App {
             }
         }
 
-        let sp = self.sp_tab.poll(32);
-        if let Some(err) = sp.error {
-            self.set_toast(format!("✗ Spotify: {err}"), 4.0);
+        let yt = self.yt_tab.poll(32);
+        if let Some(err) = yt.error {
+            self.set_toast(format!("✗ YouTube Music: {err}"), 4.0);
         }
-        if sp.page_done && self.sp_tab.items.is_empty() && self.sp_tab.error.is_none() {
-            self.sp_tab.error = Some("No results found".to_string());
+        if yt.page_done && self.yt_tab.items.is_empty() && self.yt_tab.error.is_none() {
+            self.yt_tab.error = Some("No results found".to_string());
         }
     }
 
     fn trigger_sc_search(&mut self, query: String) {
         let q = query.trim().to_string();
         if q.is_empty() {
+            return;
+        }
+        if is_youtube_url(&q) {
+            self.tab = Tab::YouTube;
+            self.yt_tab.query = q.clone();
+            self.trigger_yt_search(q);
             return;
         }
         self.cancel_prefetch();
@@ -1342,26 +1381,26 @@ impl App {
         }
     }
 
-    fn trigger_sp_search(&mut self, query: String) {
+    fn trigger_yt_search(&mut self, query: String) {
         let q = query.trim().to_string();
         if q.is_empty() {
             return;
         }
         self.cancel_prefetch();
-        let rx = spawn_sp_search_stream(q.clone(), None);
-        self.sp_tab.begin_search(q.clone(), rx);
-        if is_spotify_url(&q) {
-            self.sp_tab.breadcrumb = format!("Spotify: {q}");
-            self.set_toast("Loading Spotify link...", 3.2);
+        let rx = spawn_yt_search_stream(q.clone(), None);
+        self.yt_tab.begin_search(q.clone(), rx);
+        if is_youtube_url(&q) {
+            self.yt_tab.breadcrumb = format!("YouTube Music: {q}");
+            self.set_toast("Loading YouTube Music link...", 3.2);
         } else {
-            self.set_toast(format!("Searching Spotify: {q}"), 3.0);
+            self.set_toast(format!("Searching YouTube Music: {q}"), 3.0);
         }
     }
 
     fn active_catalog_tab(&self) -> Option<Tab> {
         match self.tab {
             Tab::SoundCloud if !self.sc_tab.items.is_empty() => Some(Tab::SoundCloud),
-            Tab::Spotify if !self.sp_tab.items.is_empty() => Some(Tab::Spotify),
+            Tab::YouTube if !self.yt_tab.items.is_empty() => Some(Tab::YouTube),
             _ => None,
         }
     }
@@ -1369,7 +1408,7 @@ impl App {
     fn catalog_state_for_tab(&self, tab: Tab) -> Option<&CatalogTabState> {
         match tab {
             Tab::SoundCloud => Some(&self.sc_tab),
-            Tab::Spotify => Some(&self.sp_tab),
+            Tab::YouTube => Some(&self.yt_tab),
             _ => None,
         }
     }
@@ -1377,7 +1416,7 @@ impl App {
     fn catalog_ctx_for_tab(tab: Tab) -> Option<NextCtx> {
         match tab {
             Tab::SoundCloud => Some(NextCtx::Sc),
-            Tab::Spotify => Some(NextCtx::Spotify),
+            Tab::YouTube => Some(NextCtx::Yt),
             _ => None,
         }
     }
@@ -1432,7 +1471,7 @@ impl App {
                     self.mpv.stop();
                     let tag = match tab {
                         Tab::SoundCloud => "SoundCloud",
-                        Tab::Spotify => "Spotify",
+                        Tab::YouTube => "YouTube Music",
                         _ => "Catalog",
                     };
                     self.set_toast(format!("■ {tag} list finished"), 2.8);
@@ -1519,42 +1558,6 @@ impl App {
             return;
         }
 
-        // Spotify catalog tab: fetch match audio directly via yt-dlp ytsearch1.
-        if self.tab == Tab::Spotify {
-            let Some(item) = self.sp_tab.items.get(self.sp_tab.cursor).cloned() else {
-                self.set_toast("Select a Spotify track to download", 2.6);
-                return;
-            };
-            if !item.is_track() {
-                self.set_toast("Select a Spotify track to download", 2.6);
-                return;
-            }
-            let artist = item.subtitle.trim();
-            let label = if artist.is_empty() {
-                item.title.trim().to_string()
-            } else {
-                format!("{artist} - {}", item.title.trim())
-            };
-            let query = item
-                .match_query
-                .clone()
-                .unwrap_or_else(|| format!("{artist} - {} audio", item.title.trim()));
-            let url = format!("ytsearch1:{}", query.trim());
-            let (tx, rx) = mpsc::channel();
-            self.dl_rx = Some(rx);
-            self.dl_active = true;
-            self.set_toast(format!("↓ Downloading: {label} → ~/Music"), 4.0);
-            spawn_download_as(
-                url,
-                label.clone(),
-                label,
-                music_home_dir(),
-                self.cookies.clone(),
-                tx,
-            );
-            return;
-        }
-
         enum DlTarget {
             Direct {
                 url: String,
@@ -1562,15 +1565,31 @@ impl App {
                 allow_playlist: bool,
                 track_count: Option<usize>,
             },
-            Matched {
-                query: String,
-                label: String,
-            },
         }
 
         let target: Option<DlTarget> = match self.tab {
             Tab::SoundCloud if !self.sc_tab.items.is_empty() => {
                 let item = &self.sc_tab.items[self.sc_tab.cursor];
+                if item.is_track() {
+                    Some(DlTarget::Direct {
+                        url: item.url.clone(),
+                        label: item.title.clone(),
+                        allow_playlist: false,
+                        track_count: None,
+                    })
+                } else if item.is_collection() {
+                    Some(DlTarget::Direct {
+                        url: item.url.clone(),
+                        label: item.title.clone(),
+                        allow_playlist: true,
+                        track_count: item.item_count,
+                    })
+                } else {
+                    None
+                }
+            }
+            Tab::YouTube if !self.yt_tab.items.is_empty() => {
+                let item = &self.yt_tab.items[self.yt_tab.cursor];
                 if item.is_track() {
                     Some(DlTarget::Direct {
                         url: item.url.clone(),
@@ -1598,18 +1617,6 @@ impl App {
                         allow_playlist: false,
                         track_count: None,
                     }),
-                    TrackSource::MatchedStream { query, .. } => {
-                        let label = match &tr.artist {
-                            Some(a) if !a.trim().is_empty() => {
-                                format!("{} - {}", a.trim(), tr.title.trim())
-                            }
-                            _ => tr.title.clone(),
-                        };
-                        Some(DlTarget::Matched {
-                            query: query.clone(),
-                            label,
-                        })
-                    }
                     TrackSource::Local(_) => {
                         self.current_track().and_then(|cur| match &cur.source {
                             TrackSource::Url(u) => Some(DlTarget::Direct {
@@ -1618,18 +1625,6 @@ impl App {
                                 allow_playlist: false,
                                 track_count: None,
                             }),
-                            TrackSource::MatchedStream { query, .. } => {
-                                let label = match &cur.artist {
-                                    Some(a) if !a.trim().is_empty() => {
-                                        format!("{} - {}", a.trim(), cur.title.trim())
-                                    }
-                                    _ => cur.title.clone(),
-                                };
-                                Some(DlTarget::Matched {
-                                    query: query.clone(),
-                                    label,
-                                })
-                            }
                             TrackSource::Local(_) => None,
                         })
                     }
@@ -1642,18 +1637,6 @@ impl App {
                     allow_playlist: false,
                     track_count: None,
                 }),
-                TrackSource::MatchedStream { query, .. } => {
-                    let label = match &cur.artist {
-                        Some(a) if !a.trim().is_empty() => {
-                            format!("{} - {}", a.trim(), cur.title.trim())
-                        }
-                        _ => cur.title.clone(),
-                    };
-                    Some(DlTarget::Matched {
-                        query: query.clone(),
-                        label,
-                    })
-                }
                 TrackSource::Local(_) => None,
             }),
         };
@@ -1687,18 +1670,6 @@ impl App {
                     music_home_dir(),
                     self.cookies.clone(),
                     allow_playlist,
-                    tx,
-                );
-            }
-            DlTarget::Matched { query, label } => {
-                self.set_toast(format!("↓ Downloading: {label} → ~/Music"), 4.0);
-                let url = format!("ytsearch1:{}", query.trim());
-                spawn_download_as(
-                    url,
-                    label.clone(),
-                    label,
-                    music_home_dir(),
-                    self.cookies.clone(),
                     tx,
                 );
             }
@@ -1795,7 +1766,7 @@ impl App {
     }
 
     fn handle_paste(&mut self, text: String) {
-        if self.sc_typing || self.sp_typing {
+        if self.sc_typing || self.yt_typing {
             let cleaned: String = text
                 .chars()
                 .map(|c| {
@@ -1812,7 +1783,7 @@ impl App {
             if self.sc_typing {
                 self.sc_tab.query.push_str(cleaned.trim());
             } else {
-                self.sp_tab.query.push_str(cleaned.trim());
+                self.yt_tab.query.push_str(cleaned.trim());
             }
             return;
         }
@@ -1828,21 +1799,21 @@ impl App {
         }
 
         let mut sc_url: Option<String> = None;
-        let mut sp_url: Option<String> = None;
+        let mut yt_url: Option<String> = None;
         let mut single_audio_path: Option<PathBuf> = None;
         let mut collected: Vec<PathBuf> = Vec::new();
         let mut rejected: Vec<String> = Vec::new();
 
         for entry in &entries {
-            if is_soundcloud_url(entry) {
-                if sc_url.is_none() {
-                    sc_url = Some(entry.clone());
+            if is_youtube_url(entry) {
+                if yt_url.is_none() {
+                    yt_url = Some(entry.clone());
                 }
                 continue;
             }
-            if is_spotify_url(entry) {
-                if sp_url.is_none() {
-                    sp_url = Some(entry.clone());
+            if is_soundcloud_url(entry) {
+                if sc_url.is_none() {
+                    sc_url = Some(entry.clone());
                 }
                 continue;
             }
@@ -1933,11 +1904,11 @@ impl App {
             return;
         }
 
-        if let Some(url) = sp_url {
-            self.tab = Tab::Spotify;
+        if let Some(url) = yt_url {
+            self.tab = Tab::YouTube;
             self.narrow_panel = true;
-            self.sp_tab.query = url.clone();
-            self.trigger_sp_search(url);
+            self.yt_tab.query = url.clone();
+            self.trigger_yt_search(url);
             return;
         }
 
@@ -1984,19 +1955,19 @@ impl App {
             }
             return;
         }
-        if self.sp_typing {
+        if self.yt_typing {
             match ev.code {
-                KeyCode::Esc => self.sp_typing = false,
+                KeyCode::Esc => self.yt_typing = false,
                 KeyCode::Enter => {
-                    self.sp_typing = false;
-                    let q = self.sp_tab.query.clone();
-                    self.trigger_sp_search(q);
+                    self.yt_typing = false;
+                    let q = self.yt_tab.query.clone();
+                    self.trigger_yt_search(q);
                 }
                 KeyCode::Backspace => {
-                    self.sp_tab.query.pop();
+                    self.yt_tab.query.pop();
                 }
                 KeyCode::Char(c) => {
-                    self.sp_tab.query.push(c);
+                    self.yt_tab.query.push(c);
                 }
                 _ => {}
             }
@@ -2007,7 +1978,7 @@ impl App {
             KeyCode::Char('q') | KeyCode::Char('Q') => self.running = false,
             KeyCode::Char(' ') => {
                 if self.queue.is_empty() {
-                    self.set_toast("[y] yazi  [/] Search  [3] SC  [4] SP", 2.8);
+                    self.set_toast("[y] yazi  [/] Search  [3] SC  [4] YT", 2.8);
                 } else if snap.idle {
                     self.consecutive_errors = 0;
                     let idx = self.current_idx.unwrap_or(0);
@@ -2021,9 +1992,9 @@ impl App {
             KeyCode::Char('w') | KeyCode::Char('W') => self.trigger_download_selected(),
             KeyCode::Char('/') => {
                 match self.tab {
-                    Tab::Spotify => {
-                        self.sp_tab.query.clear();
-                        self.sp_typing = true;
+                    Tab::YouTube => {
+                        self.yt_tab.query.clear();
+                        self.yt_typing = true;
                     }
                     _ => {
                         self.tab = Tab::SoundCloud;
@@ -2101,7 +2072,7 @@ impl App {
                 self.narrow_panel = true;
             }
             KeyCode::Char('4') => {
-                self.tab = Tab::Spotify;
+                self.tab = Tab::YouTube;
                 self.narrow_panel = true;
             }
             KeyCode::Tab => {
@@ -2116,8 +2087,8 @@ impl App {
                         match self.tab {
                             Tab::Queue => self.tab = Tab::Files,
                             Tab::Files => self.tab = Tab::SoundCloud,
-                            Tab::SoundCloud => self.tab = Tab::Spotify,
-                            Tab::Spotify => {
+                            Tab::SoundCloud => self.tab = Tab::YouTube,
+                            Tab::YouTube => {
                                 self.tab = Tab::Queue;
                                 self.narrow_panel = false;
                             }
@@ -2127,8 +2098,8 @@ impl App {
                     self.tab = match self.tab {
                         Tab::Queue => Tab::Files,
                         Tab::Files => Tab::SoundCloud,
-                        Tab::SoundCloud => Tab::Spotify,
-                        Tab::Spotify => Tab::Queue,
+                        Tab::SoundCloud => Tab::YouTube,
+                        Tab::YouTube => Tab::Queue,
                     };
                 }
             }
@@ -2278,16 +2249,16 @@ impl App {
                     _ => {}
                 }
             }
-            Tab::SoundCloud | Tab::Spotify => {
+            Tab::SoundCloud | Tab::YouTube => {
                 let tab = self.tab;
                 let n = match tab {
                     Tab::SoundCloud => self.sc_tab.items.len(),
-                    Tab::Spotify => self.sp_tab.items.len(),
+                    Tab::YouTube => self.yt_tab.items.len(),
                     _ => 0,
                 };
                 let cursor = match tab {
                     Tab::SoundCloud => self.sc_tab.cursor,
-                    Tab::Spotify => self.sp_tab.cursor,
+                    Tab::YouTube => self.yt_tab.cursor,
                     _ => 0,
                 };
                 match code {
@@ -2296,7 +2267,7 @@ impl App {
                         if tab == Tab::SoundCloud {
                             self.sc_tab.cursor = next;
                         } else {
-                            self.sp_tab.cursor = next;
+                            self.yt_tab.cursor = next;
                         }
                         self.maybe_load_more_catalog(tab);
                     }
@@ -2305,7 +2276,7 @@ impl App {
                         if tab == Tab::SoundCloud {
                             self.sc_tab.cursor = prev;
                         } else {
-                            self.sp_tab.cursor = prev;
+                            self.yt_tab.cursor = prev;
                         }
                     }
                     KeyCode::Enter | KeyCode::Char('l') if n > 0 => {
@@ -2317,8 +2288,8 @@ impl App {
                             self.sc_tab.query.clear();
                             self.sc_typing = true;
                         } else {
-                            self.sp_tab.query.clear();
-                            self.sp_typing = true;
+                            self.yt_tab.query.clear();
+                            self.yt_typing = true;
                         }
                     }
                     KeyCode::Backspace | KeyCode::Char('h') => {
@@ -2356,8 +2327,15 @@ impl App {
         let mut start_idx: usize = 0;
         let single_file_mode = targets.len() == 1;
         let mut first_sc_url: Option<String> = None;
+        let mut first_yt_url: Option<String> = None;
 
         for t in targets {
+            if is_youtube_url(&t) {
+                if first_yt_url.is_none() {
+                    first_yt_url = Some(t);
+                }
+                continue;
+            }
             if is_soundcloud_url(&t) {
                 if first_sc_url.is_none() {
                     first_sc_url = Some(t);
@@ -2420,6 +2398,11 @@ impl App {
             self.sc_tab.query = url.clone();
             self.sc_load_all_to_queue = true;
             self.trigger_sc_search(url);
+        } else if let Some(url) = first_yt_url {
+            self.tab = Tab::YouTube;
+            self.narrow_panel = true;
+            self.yt_tab.query = url.clone();
+            self.trigger_yt_search(url);
         }
     }
 
@@ -2521,11 +2504,11 @@ impl App {
 
     fn prefetch_upcoming_covers(&mut self) {
         match self.active_next_ctx() {
-            NextCtx::Sc | NextCtx::Spotify => {
+            NextCtx::Sc | NextCtx::Yt => {
                 let ctx = self.active_next_ctx();
                 let state = match ctx {
                     NextCtx::Sc => &self.sc_tab,
-                    NextCtx::Spotify => &self.sp_tab,
+                    NextCtx::Yt => &self.yt_tab,
                     NextCtx::Queue => return,
                 };
                 let start = self
@@ -2726,11 +2709,11 @@ impl App {
 
         // راهنما بر اساس عرض واقعی کوتاه می‌شود تا در پنجره‌های باریک سرریز نکند
         let help = if width >= 88 {
-            "[Space]Play [n/p]Skip [/]SC [w]Save [y]Yazi [r]Rep [s]Shuf [t]Theme [v]Vis [e]FX [q]Quit"
+            "[Space]Play [n/p]Skip [/]Search [w]Save [y]Yazi [r]Rep [s]Shuf [t]Theme [v]Vis [e]FX [q]Quit"
         } else if width >= 65 {
-            "[Space]Play [n/p]Skip [/]SC [s]Shuf [t]Theme [v]Vis [e]FX [q]Quit"
+            "[Space]Play [n/p]Skip [/]Search [s]Shuf [t]Theme [v]Vis [e]FX [q]Quit"
         } else if width >= 48 {
-            "[Space]Play [n/p]Skip [/]SC [v]Vis [e]FX [q]Quit"
+            "[Space]Play [n/p]Skip [/]Search [v]Vis [e]FX [q]Quit"
         } else {
             "[Space]Play [n/p]Skip [e]FX [q]Quit"
         };
@@ -2786,7 +2769,7 @@ impl App {
         let q_lbl = format!(" 1:Q({}) ", self.queue.len());
         let f_lbl = " 2:FILES ";
         let s_lbl = " 3:SC ";
-        let p_lbl = " 4:SP ";
+        let p_lbl = " 4:YT ";
         let tab_fmt = |lbl: &str, active: bool| -> String {
             if active {
                 format!("{acc_bg}{}{lbl}", fg([0, 0, 0]))
@@ -2803,7 +2786,7 @@ impl App {
             tab_fmt(&q_lbl, self.tab == Tab::Queue),
             tab_fmt(f_lbl, self.tab == Tab::Files),
             tab_fmt(s_lbl, self.tab == Tab::SoundCloud),
-            tab_fmt(p_lbl, self.tab == Tab::Spotify),
+            tab_fmt(p_lbl, self.tab == Tab::YouTube),
             "─".repeat(fill)
         ));
 
@@ -2826,13 +2809,16 @@ impl App {
                     (" [/] Search or paste SC URL...".to_string(), false)
                 }
             }
-            Tab::Spotify => {
-                if self.sp_typing {
-                    (format!(" Search/URL: {}▏", self.sp_tab.query), true)
-                } else if !self.sp_tab.breadcrumb.is_empty() && !self.sp_tab.items.is_empty() {
-                    (format!(" {}", self.sp_tab.breadcrumb), false)
+            Tab::YouTube => {
+                if self.yt_typing {
+                    (format!(" Search/URL: {}▏", self.yt_tab.query), true)
+                } else if !self.yt_tab.breadcrumb.is_empty() && !self.yt_tab.items.is_empty() {
+                    (format!(" {}", self.yt_tab.breadcrumb), false)
                 } else {
-                    (" [/] Search or paste Spotify URL...".to_string(), false)
+                    (
+                        " [/] Search or paste YouTube Music URL...".to_string(),
+                        false,
+                    )
                 }
             }
         };
@@ -2848,6 +2834,7 @@ impl App {
         lines.push(format!("{pbg}{b_fg}├{}┤\x1b[0m", "─".repeat(inner)));
 
         let list_h = height.saturating_sub(5).max(1);
+        self.catalog_list_h = list_h;
         match self.tab {
             Tab::Queue => {
                 let total = self.queue.len();
@@ -2887,7 +2874,10 @@ impl App {
                         }
                         let is_cur = self.current_idx == Some(idx);
                         let is_sel = idx == self.queue_cursor;
-                        let badge = if self.queue[idx].is_url() { "SC " } else { "" };
+                        let badge = self.queue[idx]
+                            .provider_tag()
+                            .map(|t| format!("{t} "))
+                            .unwrap_or_default();
                         let marker = if is_cur {
                             if playing {
                                 "♪ ".to_string()
@@ -2958,17 +2948,17 @@ impl App {
                     }
                 }
             }
-            Tab::SoundCloud | Tab::Spotify => {
+            Tab::SoundCloud | Tab::YouTube => {
                 let tab = self.tab;
                 let provider_name = if tab == Tab::SoundCloud {
                     "SoundCloud"
                 } else {
-                    "Spotify"
+                    "YouTube Music"
                 };
                 let state = if tab == Tab::SoundCloud {
                     &mut self.sc_tab
                 } else {
-                    &mut self.sp_tab
+                    &mut self.yt_tab
                 };
                 if state.loading {
                     let spin = ["◐", "◓", "◑", "◒"][((frame_no / 3) as usize) % 4];
@@ -3004,9 +2994,9 @@ impl App {
                     } else {
                         vec![
                             String::new(),
-                            "Spotify (Web API + yt-dlp)".to_string(),
+                            "YouTube Music (InnerTube + yt-dlp)".to_string(),
                             String::new(),
-                            "[/] Search or paste Spotify URL".to_string(),
+                            "[/] Search or paste YouTube Music URL".to_string(),
                             "Enter:Open/Play  a:Add  P:Play all".to_string(),
                         ]
                     };
@@ -3103,7 +3093,7 @@ impl App {
             Tab::Queue => " Tab:Switch  w:Save  t:Theme  +/-:Vol",
             Tab::Files => " Enter:Play  a:Queue  h:Up  y:Yazi",
             Tab::SoundCloud => " /:Search  Enter:Open  a:Add  P:All  h:Back",
-            Tab::Spotify => " /:Search  Enter:Open  a:Add  P:All  h:Back",
+            Tab::YouTube => " /:Search  Enter:Open  a:Add  P:All  h:Back",
         };
         lines.push(format!(
             "{pbg}{b_fg}│{d_fg}{}{b_fg}│\x1b[0m",
@@ -3463,7 +3453,7 @@ impl App {
 
             self.poll_catalog_tabs();
             match self.tab {
-                Tab::SoundCloud | Tab::Spotify => self.maybe_load_more_catalog(self.tab),
+                Tab::SoundCloud | Tab::YouTube => self.maybe_load_more_catalog(self.tab),
                 _ => {}
             }
             self.poll_downloads();
@@ -3611,7 +3601,7 @@ fn try_replace_running_instance(targets: &[String]) -> bool {
     let normalized: Vec<String> = targets
         .iter()
         .map(|t| {
-            if is_soundcloud_url(t) {
+            if is_youtube_url(t) || is_soundcloud_url(t) {
                 return t.clone();
             }
             let p = expand_tilde(t);
@@ -3866,7 +3856,7 @@ fn normalize_dropped_entry(raw: &str) -> String {
 }
 
 fn dropped_entry_usable(entry: &str) -> bool {
-    is_soundcloud_url(entry) || Path::new(entry).exists()
+    is_youtube_url(entry) || is_soundcloud_url(entry) || Path::new(entry).exists()
 }
 
 /// استخراج مسیرها از متن Paste/Drop؛ هم خروجی مستقیم Kitty (مسیرها با newline جدا

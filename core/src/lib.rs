@@ -5,6 +5,6 @@ pub mod dsp;
 pub mod model;
 pub mod mpv;
 pub mod soundcloud;
-pub mod spotify;
 pub mod tools;
 pub mod visual;
+pub mod youtube;

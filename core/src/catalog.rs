@@ -1,17 +1,18 @@
+use std::collections::HashSet;
 use std::sync::mpsc::Receiver;
 
-/// Catalog provider for the shared SoundCloud / Spotify browse tabs.
+/// Catalog provider for the shared SoundCloud / YouTube Music browse tabs.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Provider {
     SoundCloud,
-    Spotify,
+    YouTube,
 }
 
 impl Provider {
     pub fn tag(self) -> &'static str {
         match self {
             Self::SoundCloud => "SC",
-            Self::Spotify => "SP",
+            Self::YouTube => "YT",
         }
     }
 }
@@ -36,8 +37,6 @@ pub struct CatalogItem {
     pub followers: Option<u64>,
     pub url: String,
     pub thumbnail: Option<String>,
-    /// Spotify tracks: query used to match the audio through yt-dlp.
-    pub match_query: Option<String>,
 }
 
 impl CatalogItem {
@@ -56,7 +55,7 @@ impl CatalogItem {
     pub fn badge(&self) -> String {
         match (self.provider, self.kind) {
             (Provider::SoundCloud, CatalogKind::Artist) => "[USR]".to_string(),
-            (Provider::Spotify, CatalogKind::Artist) => "[ART]".to_string(),
+            (Provider::YouTube, CatalogKind::Artist) => "[ART]".to_string(),
             (_, CatalogKind::Playlist) => match self.item_count {
                 Some(n) if n > 0 => format!("[PL·{n}]"),
                 _ => "[PL]".to_string(),
@@ -126,13 +125,19 @@ pub fn compact_number(n: u64) -> String {
 
 #[derive(Clone, Debug)]
 pub enum PageCursor {
-    SoundCloudHref(String),
+    SoundCloudChain {
+        current_href: String,
+        fallback_hrefs: Vec<String>,
+    },
     SoundCloudPlaylistIds {
         remaining_ids: Vec<String>,
     },
-    SpotifyOffset {
-        endpoint: String,
-        next_url: Option<String>,
+    YouTubeContinuation {
+        is_search: bool,
+        token: String,
+    },
+    YouTubeBrowse {
+        browse_id: String,
     },
 }
 
@@ -161,7 +166,7 @@ pub struct CatalogPoll {
     pub disconnected: bool,
 }
 
-/// Shared state for the SoundCloud and Spotify browse tabs.
+/// Shared state for the SoundCloud and YouTube Music browse tabs.
 pub struct CatalogTabState {
     pub query: String,
     pub items: Vec<CatalogItem>,
@@ -174,6 +179,8 @@ pub struct CatalogTabState {
     pub breadcrumb: String,
     pub history: Vec<SavedCatalogView>,
     pub error: Option<String>,
+    pub seen_urls: HashSet<String>,
+    pub inflight_cursor: Option<PageCursor>,
 }
 
 impl CatalogTabState {
@@ -190,6 +197,8 @@ impl CatalogTabState {
             breadcrumb: String::new(),
             history: Vec::new(),
             error: None,
+            seen_urls: HashSet::new(),
+            inflight_cursor: None,
         }
     }
 
@@ -205,6 +214,8 @@ impl CatalogTabState {
         self.history.clear();
         self.breadcrumb = format!("Search: {query}");
         self.error = None;
+        self.seen_urls.clear();
+        self.inflight_cursor = None;
     }
 
     pub fn begin_view(&mut self, breadcrumb: String, rx: Receiver<CatalogEvent>) {
@@ -217,12 +228,25 @@ impl CatalogTabState {
         self.stream_rx = Some(rx);
         self.breadcrumb = breadcrumb;
         self.error = None;
+        self.seen_urls.clear();
+        self.inflight_cursor = None;
     }
 
-    pub fn begin_more(&mut self, rx: Receiver<CatalogEvent>) {
+    pub fn begin_more(&mut self, cursor_backup: Option<PageCursor>, rx: Receiver<CatalogEvent>) {
         self.loading_more = true;
         self.stream_rx = Some(rx);
         self.error = None;
+        self.inflight_cursor = cursor_backup;
+    }
+
+    fn restore_inflight_cursor(&mut self) {
+        if self.loading_more {
+            if let Some(cursor) = self.inflight_cursor.take() {
+                self.next_cursor = Some(cursor);
+            }
+        } else {
+            self.inflight_cursor = None;
+        }
     }
 
     pub fn poll(&mut self, max_msgs: usize) -> CatalogPoll {
@@ -234,6 +258,9 @@ impl CatalogTabState {
         for _ in 0..max_msgs {
             match rx.try_recv() {
                 Ok(CatalogEvent::Item(item)) => {
+                    if !self.seen_urls.insert(item.url.clone()) {
+                        continue;
+                    }
                     if item.is_track() && out.first_track.is_none() {
                         out.first_track = Some(self.items.len());
                     }
@@ -244,11 +271,13 @@ impl CatalogTabState {
                     self.next_cursor = next;
                     self.loading = false;
                     self.loading_more = false;
+                    self.inflight_cursor = None;
                     out.page_done = true;
                     keep = false;
                     break;
                 }
                 Ok(CatalogEvent::Error(err)) => {
+                    self.restore_inflight_cursor();
                     self.error = Some(err.clone());
                     self.loading = false;
                     self.loading_more = false;
@@ -258,6 +287,7 @@ impl CatalogTabState {
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.restore_inflight_cursor();
                     self.loading = false;
                     self.loading_more = false;
                     out.disconnected = true;
@@ -303,6 +333,8 @@ impl CatalogTabState {
         self.loading_more = false;
         self.stream_rx = None;
         self.error = None;
+        self.inflight_cursor = None;
+        self.seen_urls = self.items.iter().map(|it| it.url.clone()).collect();
         true
     }
 

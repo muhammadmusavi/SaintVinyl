@@ -1,4 +1,4 @@
-use crate::catalog::{CatalogItem, Provider};
+use crate::catalog::CatalogItem;
 use crate::soundcloud::ScTrack;
 use crate::tools;
 use std::cmp::Ordering;
@@ -40,7 +40,7 @@ impl RepeatMode {
 pub enum NextCtx {
     Queue,
     Sc,
-    Spotify,
+    Yt,
 }
 
 pub enum PrefetchState {
@@ -71,11 +71,6 @@ pub enum PrefetchState {
 pub enum TrackSource {
     Local(PathBuf),
     Url(String),
-    /// Spotify track matched on demand through yt-dlp.
-    MatchedStream {
-        query: String,
-        origin_url: String,
-    },
 }
 
 #[derive(Clone, Debug)]
@@ -129,18 +124,7 @@ impl Track {
         } else {
             Some(item.subtitle.clone())
         };
-        let source = match item.provider {
-            Provider::SoundCloud => TrackSource::Url(item.url.clone()),
-            Provider::Spotify => {
-                let query = item.match_query.clone().unwrap_or_else(|| {
-                    format!("{} - {} audio", item.subtitle.trim(), item.title.trim())
-                });
-                TrackSource::MatchedStream {
-                    query,
-                    origin_url: item.url.clone(),
-                }
-            }
-        };
+        let source = TrackSource::Url(item.url.clone());
         let title = item.title;
         Self {
             title,
@@ -155,9 +139,6 @@ impl Track {
         match &self.source {
             TrackSource::Local(p) => p.to_string_lossy().into_owned(),
             TrackSource::Url(u) => u.clone(),
-            TrackSource::MatchedStream { query, .. } => {
-                format!("ytdl://ytsearch1:{}", query.trim())
-            }
         }
     }
 
@@ -165,7 +146,6 @@ impl Track {
         match &self.source {
             TrackSource::Local(p) => p.to_string_lossy().into_owned(),
             TrackSource::Url(u) => u.clone(),
-            TrackSource::MatchedStream { origin_url, .. } => origin_url.clone(),
         }
     }
 
@@ -174,17 +154,14 @@ impl Track {
     }
 
     pub fn is_streamable_remote(&self) -> bool {
-        matches!(
-            self.source,
-            TrackSource::Url(_) | TrackSource::MatchedStream { .. }
-        )
+        matches!(self.source, TrackSource::Url(_))
     }
 
     pub fn provider_tag(&self) -> Option<&'static str> {
         match &self.source {
-            TrackSource::Url(u) if u.contains("spotify.com") => Some("SP"),
-            TrackSource::Url(_) => Some("SC"),
-            TrackSource::MatchedStream { .. } => Some("SP"),
+            TrackSource::Url(u) if crate::youtube::is_youtube_url(u) => Some("YT"),
+            TrackSource::Url(u) if crate::soundcloud::is_soundcloud_url(u) => Some("SC"),
+            TrackSource::Url(_) => Some("WEB"),
             TrackSource::Local(_) => None,
         }
     }
