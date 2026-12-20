@@ -2,7 +2,7 @@
 
 A lightweight terminal music player written in Rust and powered by `mpv`, featuring Kitty inline graphics, a real-time visualizer, procedural convolution reverb presets, and native SoundCloud search & streaming.
 
-<img width="665" height="738" alt="screenshot-2026-12-20-172806" src="https://github.com/user-attachments/assets/99506f58-4644-47c2-8de4-1e0dc678a512" /> <img width="660" height="734" alt="screenshot-2026-12-20-173304" src="https://github.com/user-attachments/assets/5625d1a5-11ad-438c-843f-25978b496c2a" />
+<img width="49%" alt="screenshot-2026-12-20-172806" src="https://github.com/user-attachments/assets/99506f58-4644-47c2-8de4-1e0dc678a512" /> <img width="49%" alt="screenshot-2026-12-20-173304" src="https://github.com/user-attachments/assets/5625d1a5-11ad-438c-843f-25978b496c2a" />
 
 
 
